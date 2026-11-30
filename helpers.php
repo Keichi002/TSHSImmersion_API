@@ -1,0 +1,1653 @@
+<?php
+
+date_default_timezone_set('Asia/Manila');
+
+function applyCorsHeaders(string $methods = 'GET, POST, PUT, PATCH, DELETE, OPTIONS'): void
+{
+    $httpOrigin = trim((string)($_SERVER['HTTP_ORIGIN'] ?? ''));
+    $configuredRaw = defined('CORS_ORIGIN') ? (string)CORS_ORIGIN : 'http://localhost';
+    $allowedOrigins = array_values(array_filter(array_map(
+        static fn($item) => rtrim(trim($item), '/'),
+        explode(',', $configuredRaw)
+    )));
+
+    $allowOriginHeader = $allowedOrigins[0] ?? 'http://localhost';
+    if ($httpOrigin !== '') {
+        $normalizedHttpOrigin = rtrim($httpOrigin, '/');
+        if (preg_match('#^https?://(localhost|127\.0\.0\.1)(:\d+)?$#i', $normalizedHttpOrigin)) {
+            $allowOriginHeader = $httpOrigin;
+        } elseif (in_array('*', $allowedOrigins, true) || in_array($normalizedHttpOrigin, $allowedOrigins, true)) {
+            $allowOriginHeader = $httpOrigin;
+        }
+    }
+
+    header('Access-Control-Allow-Origin: ' . $allowOriginHeader);
+    header('Access-Control-Allow-Methods: ' . $methods);
+    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Actor-Username, X-Actor-Id, X-Actor-Role, X-HTTP-Method-Override');
+    header('Access-Control-Allow-Credentials: true');
+    header('Vary: Origin');
+}
+
+function setCorsHeaders(string $methods = 'GET, POST, PUT, PATCH, DELETE, OPTIONS'): void
+{
+    applyCorsHeaders($methods);
+    header('Content-Type: application/json; charset=UTF-8');
+}
+
+function checkLoginRateLimit(string $accountIdentifier = ''): bool
+{
+    if (session_status() === PHP_SESSION_NONE) {
+        @session_start();
+    }
+    $ip  = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+    $accKey = strtolower(trim($accountIdentifier));
+    // Key by account identifier so rate limit is specific to the account being logged into
+    $key = 'login_attempts_' . md5($ip . '_' . ($accKey !== '' ? $accKey : 'global'));
+
+    if (!isset($_SESSION[$key])) {
+        $_SESSION[$key] = ['count' => 0, 'since' => time()];
+    }
+
+    $data = &$_SESSION[$key];
+    $windowSeconds = 300; 
+
+    if (time() - $data['since'] > $windowSeconds) {
+        $data = ['count' => 0, 'since' => time()];
+    }
+
+    return $data['count'] >= 5;
+}
+
+function recordFailedLoginAttempt(string $accountIdentifier = ''): void
+{
+    if (session_status() === PHP_SESSION_NONE) {
+        @session_start();
+    }
+    $ip  = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+    $accKey = strtolower(trim($accountIdentifier));
+    $key = 'login_attempts_' . md5($ip . '_' . ($accKey !== '' ? $accKey : 'global'));
+
+    if (!isset($_SESSION[$key])) {
+        $_SESSION[$key] = ['count' => 0, 'since' => time()];
+    }
+
+    $_SESSION[$key]['count']++;
+}
+
+function clearLoginAttempts(string $accountIdentifier = ''): void
+{
+    if (session_status() === PHP_SESSION_NONE) {
+        @session_start();
+    }
+    $ip  = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+    $accKey = strtolower(trim($accountIdentifier));
+    unset($_SESSION['login_attempts_' . md5($ip . '_' . ($accKey !== '' ? $accKey : 'global'))]);
+}
+
+function jsonError(string $message, int $code = 400, array $extra = []): void
+{
+    http_response_code($code);
+    $payload = array_merge(['success' => false, 'error' => $message], $extra);
+    echo json_encode($payload);
+    exit;
+}
+
+function jsonSuccess(mixed $data = null): void
+{
+    $payload = ['success' => true];
+    if ($data !== null) {
+        $payload['data'] = $data;
+    }
+    echo json_encode($payload);
+    exit;
+}
+
+function getJsonInput(): array
+{
+    static $cached = null;
+    if ($cached !== null) {
+        return $cached;
+    }
+    $raw = $GLOBALS['__RAW_JSON_INPUT__'] ?? file_get_contents('php://input');
+    if ($raw === false || $raw === '') {
+        $cached = [];
+        return $cached;
+    }
+    $decoded = is_array($raw) ? $raw : json_decode($raw, true);
+    $cached = is_array($decoded) ? $decoded : [];
+    return $cached;
+}
+
+function getClientIp(): string
+{
+    return $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+}
+
+function logAudit(
+    PDO $pdo,
+    string $username,
+    ?int $userId,
+    string $action,
+    ?string $resourceType = null,
+    ?int $resourceId = null,
+    string $status = 'success',
+    ?string $details = null
+): void {
+    $stmt = $pdo->prepare(
+        'INSERT INTO audit_logs (user_id, username, action, resource_type, resource_id, status, ip_address, details)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    $stmt->execute([
+        $userId,
+        $username,
+        $action,
+        $resourceType,
+        $resourceId,
+        $status,
+        getClientIp(),
+        $details,
+    ]);
+}
+
+function startSessionIfNeeded(): void
+{
+    if (session_status() === PHP_SESSION_NONE) {
+        $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+            || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https')
+            || ((int)($_SERVER['SERVER_PORT'] ?? 80) === 443);
+        @session_set_cookie_params([
+            'lifetime' => 0,
+            'path'     => '/',
+            'secure'   => $isHttps,
+            'httponly' => true,
+            'samesite' => $isHttps ? 'None' : 'Lax',
+        ]);
+        @session_start();
+    }
+}
+
+function getCurrentUserSession(): ?array
+{
+    startSessionIfNeeded();
+    if (isset($_SESSION['user']) && is_array($_SESSION['user'])) {
+        return $_SESSION['user'];
+    }
+    return null;
+}
+
+function firstNonEmptyString(array $candidates): string
+{
+    foreach ($candidates as $val) {
+        if ($val === null) continue;
+        $str = trim((string)$val);
+        if ($str !== '') {
+            return $str;
+        }
+    }
+    return '';
+}
+
+function firstPositiveInt(array $candidates): int
+{
+    foreach ($candidates as $val) {
+        if ($val === null || $val === '') continue;
+        $num = (int)$val;
+        if ($num > 0) {
+            return $num;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Look up a user row by username/email first, falling back to positive numeric id.
+ */
+function lookupUserByUsernameOrId(PDO $pdo, string $username, int $id): ?array
+{
+    $cleanUser = trim($username);
+    if ($cleanUser !== '' && strtolower($cleanUser) !== 'guest') {
+        $stmt = $pdo->prepare('SELECT id, username, role, status FROM users WHERE username = ? OR email = ? LIMIT 1');
+        $stmt->execute([$cleanUser, $cleanUser]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row) {
+            return $row;
+        }
+    }
+    if ($id > 0) {
+        $stmt = $pdo->prepare('SELECT id, username, role, status FROM users WHERE id = ? LIMIT 1');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row) {
+            return $row;
+        }
+    }
+    return null;
+}
+
+function requireAuth(array $allowedRoles = []): array
+{
+    $checkRoleAllowed = function(string $role, array $allowed): bool {
+        if (empty($allowed)) return true;
+        $r = strtolower(trim($role));
+        $normAllowed = array_map('strtolower', $allowed);
+        if (in_array($r, $normAllowed, true)) return true;
+        // If 'teacher' is allowed, allow 'monitor', 'adviser', 'supervisor', 'coordinator'
+        if (in_array('teacher', $normAllowed, true) && in_array($r, ['teacher', 'adviser', 'monitor', 'supervisor', 'coordinator', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor'], true)) {
+            return true;
+        }
+        // If 'supervisor' is allowed, allow 'supervisor', 'teacher', 'admin', 'monitor', 'adviser'
+        if (in_array('supervisor', $normAllowed, true) && in_array($r, ['supervisor', 'teacher', 'admin', 'monitor', 'adviser'], true)) {
+            return true;
+        }
+        return false;
+    };
+
+    $input = getJsonInput();
+    $user = null;
+
+    // Check if request headers or payload explicitly specify an actor
+    $actorCandidates = [
+        $_SERVER['HTTP_X_ACTOR_USERNAME'] ?? null,
+        $input['actorUsername'] ?? null,
+        $input['actor_username'] ?? null,
+        $_POST['actorUsername'] ?? null,
+        $_GET['actorUsername'] ?? null,
+    ];
+    $actorIdCandidates = [
+        $_SERVER['HTTP_X_ACTOR_ID'] ?? null,
+        $input['actorId'] ?? null,
+        $input['actor_id'] ?? null,
+        $_POST['actorId'] ?? null,
+        $_GET['actorId'] ?? null,
+    ];
+    $reqActor = firstNonEmptyString($actorCandidates);
+    $reqActorId = firstPositiveInt($actorIdCandidates);
+
+    if (($reqActor !== '' && strtolower($reqActor) !== 'guest') || $reqActorId > 0) {
+        try {
+            $pdo = getConnection();
+            $dbUser = lookupUserByUsernameOrId($pdo, $reqActor, $reqActorId);
+            if ($dbUser && $checkRoleAllowed($dbUser['role'], $allowedRoles)) {
+                $user = [
+                    'id'       => (int)$dbUser['id'],
+                    'username' => $dbUser['username'],
+                    'role'     => strtolower($dbUser['role'])
+                ];
+            }
+        } catch (Throwable $e) {}
+    }
+
+    // Fallback to current PHP session if no explicit actor or if actor didn't resolve
+    if (!$user) {
+        $sessionUser = getCurrentUserSession();
+        if ($sessionUser && $checkRoleAllowed($sessionUser['role'] ?? '', $allowedRoles)) {
+            $user = $sessionUser;
+        }
+    }
+
+    // If still not authorized, check secondary candidates (e.g. form fields, teacher fallbacks)
+    if (!$user) {
+        $allowTeacherFallback = in_array('teacher', array_map('strtolower', $allowedRoles), true);
+        $usernameCandidates = [
+            $input['username'] ?? null,
+            $_POST['username'] ?? null,
+            $_GET['username'] ?? null,
+        ];
+        $idCandidates = [];
+        if ($allowTeacherFallback) {
+            $usernameCandidates[] = $input['teacher_username'] ?? null;
+            $usernameCandidates[] = $input['teacherUsername'] ?? null;
+            $usernameCandidates[] = $_POST['teacher_username'] ?? null;
+            $usernameCandidates[] = $_POST['teacherUsername'] ?? null;
+            $usernameCandidates[] = $_GET['teacher_username'] ?? null;
+            $usernameCandidates[] = $_GET['teacherUsername'] ?? null;
+            $idCandidates[] = $input['teacher_id'] ?? null;
+            $idCandidates[] = $input['teacherId'] ?? null;
+            $idCandidates[] = $_POST['teacher_id'] ?? null;
+            $idCandidates[] = $_POST['teacherId'] ?? null;
+            $idCandidates[] = $_GET['teacher_id'] ?? null;
+            $idCandidates[] = $_GET['teacherId'] ?? null;
+        }
+
+        $reqUsername = firstNonEmptyString($usernameCandidates);
+        $reqUserId = firstPositiveInt($idCandidates);
+
+        if (($reqUsername !== '' && strtolower($reqUsername) !== 'guest') || $reqUserId > 0) {
+            try {
+                $pdo = getConnection();
+                $dbUser = lookupUserByUsernameOrId($pdo, $reqUsername, $reqUserId);
+                if ($dbUser && $checkRoleAllowed($dbUser['role'], $allowedRoles)) {
+                    $user = [
+                        'id'       => (int)$dbUser['id'],
+                        'username' => $dbUser['username'],
+                        'role'     => strtolower($dbUser['role'])
+                    ];
+                }
+            } catch (Throwable $e) {}
+        }
+    }
+
+    if (!$user) {
+        $actor = actorFromRequest($input);
+        if (!empty($actor['username']) && $actor['username'] !== 'guest') {
+            $actorRole = $actor['role'] ?? 'guest';
+            if (!empty($allowedRoles) && !$checkRoleAllowed($actorRole, $allowedRoles)) {
+                jsonError('Unauthorized access.', 401);
+            }
+            return [
+                'id'       => $actor['userId'],
+                'username' => $actor['username'],
+                'role'     => $actorRole
+            ];
+        }
+        jsonError('Authentication required.', 401);
+    }
+    if (!empty($allowedRoles) && $user && !$checkRoleAllowed($user['role'] ?? '', $allowedRoles)) {
+        jsonError('Unauthorized access for this role.', 403);
+    }
+    return $user ?? ['username' => 'guest', 'role' => 'guest'];
+}
+
+function getAuthenticatedStudentUsername(): ?string
+{
+    $user = getCurrentUserSession();
+    if (!$user) return null;
+    if (strtolower($user['role'] ?? '') !== 'student') return null;
+    return $user['username'] ?? null;
+}
+
+function resolveStudentUsername(string $requestedUsername = ''): string
+{
+    $user = getCurrentUserSession();
+    if (!$user) return $requestedUsername;
+    $role = strtolower($user['role'] ?? 'guest');
+    if ($role === 'student') {
+        
+        return $user['username'] ?? $requestedUsername;
+    }
+    
+    return $requestedUsername;
+}
+
+function actorFromRequest(array $input): array
+{
+    $sessionUser = getCurrentUserSession();
+    $username = firstNonEmptyString([
+        $input['actorUsername'] ?? null,
+        $_POST['actorUsername'] ?? null,
+        $_GET['actorUsername'] ?? null,
+        $_SERVER['HTTP_X_ACTOR_USERNAME'] ?? null,
+        $sessionUser['username'] ?? null,
+        $input['username'] ?? null,
+        $_POST['username'] ?? null,
+        $_GET['username'] ?? null,
+        $input['teacher_username'] ?? null,
+        $input['teacherUsername'] ?? null,
+        $_GET['teacher_username'] ?? null,
+        $_GET['teacherUsername'] ?? null,
+        $_POST['teacher_username'] ?? null,
+        $_POST['teacherUsername'] ?? null,
+    ]);
+    if ($username === '') {
+        $username = 'guest';
+    }
+    $role = strtolower(firstNonEmptyString([
+        $input['actorRole'] ?? null,
+        $_POST['actorRole'] ?? null,
+        $_GET['actorRole'] ?? null,
+        $_SERVER['HTTP_X_ACTOR_ROLE'] ?? null,
+        $sessionUser['role'] ?? null,
+        $input['role'] ?? null,
+        $_POST['role'] ?? null,
+        $_GET['role'] ?? null,
+    ]));
+    if ($role === '') {
+        $hasTeacherHint = !empty($input['teacher_username']) || !empty($input['teacherUsername']) || !empty($_GET['teacher_username']) || !empty($_GET['teacherUsername']) || !empty($_POST['teacher_username']) || !empty($_POST['teacherUsername']);
+        $role = $hasTeacherHint ? 'teacher' : 'guest';
+    }
+    $userId = firstPositiveInt([
+        $input['actorId'] ?? null,
+        $_POST['actorId'] ?? null,
+        $_GET['actorId'] ?? null,
+        $sessionUser['id'] ?? null,
+        $input['id'] ?? null,
+        $_GET['id'] ?? null,
+        $_GET['student_id'] ?? null,
+        $input['teacher_id'] ?? null,
+        $input['teacherId'] ?? null,
+        $_GET['teacher_id'] ?? null,
+        $_GET['teacherId'] ?? null,
+        $_POST['teacher_id'] ?? null,
+        $_POST['teacherId'] ?? null,
+    ]);
+    if ($userId === 0) {
+        $userId = null;
+    }
+
+    if (($role === 'guest' || $userId === null) && $username !== '' && $username !== 'guest') {
+        try {
+            $pdo = getConnection();
+            $uStmt = $pdo->prepare('SELECT id, role FROM users WHERE username = ? OR email = ? LIMIT 1');
+            $uStmt->execute([$username, $username]);
+            $uRow = $uStmt->fetch();
+            if ($uRow) {
+                if ($role === 'guest') $role = strtolower($uRow['role']);
+                if ($userId === null) $userId = (int)$uRow['id'];
+            }
+        } catch (Throwable $e) {}
+    }
+
+    return ['username' => $username, 'userId' => $userId, 'role' => $role];
+}
+
+function handleDatabaseException(PDOException $e, string $customMessage = 'Database operation failed.'): void
+{
+    $code = (string)$e->getCode();
+    $msg = $e->getMessage();
+
+    if ($code === '23000' || str_contains($msg, 'foreign key constraint fails') || str_contains($msg, '1452') || str_contains($msg, '1451')) {
+        if (str_contains($msg, 'Cannot delete or update a parent row') || str_contains($msg, '1451')) {
+            jsonError('Cannot delete or modify this record because other active records depend on it (e.g., student assignments, reviews, or logs).', 409);
+        }
+        jsonError('Cannot complete operation: the referenced user, student profile, or company record does not exist.', 400);
+    }
+
+    if ($code === '23000' && (str_contains($msg, 'Duplicate entry') || str_contains($msg, '1062'))) {
+        jsonError('A record with this unique identifier or username already exists.', 409);
+    }
+
+    jsonError($customMessage . ' (' . $msg . ')', 500);
+}
+
+function checkStudentRequirementCompliance(PDO $pdo, string $username): array
+{
+    $requiredDocuments = [
+        'Application Letter',
+        'Resume',
+        'Barangay Clearance',
+        'Police Clearance',
+        "Mayor's Clearance",
+        'Medical Certificate',
+        'Parent Consent',
+        'Industry Assignment'
+    ];
+
+    $stmt = $pdo->prepare("
+        SELECT document_name, file_name, status 
+        FROM files 
+        WHERE (user_id = ? OR student_name = ?)
+    ");
+    $stmt->execute([$username, $username]);
+    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $approvedDocs = [];
+    foreach ($rows as $row) {
+        $status = strtolower(trim($row['status'] ?? ''));
+        if ($status === 'approved') {
+            $docName = trim($row['document_name'] ?? $row['file_name'] ?? '');
+            if ($docName !== '') {
+                $approvedDocs[strtolower($docName)] = true;
+            }
+        }
+    }
+
+    $missing = [];
+    $approvedCount = 0;
+    foreach ($requiredDocuments as $reqDoc) {
+        $normalized = strtolower($reqDoc);
+        if (isset($approvedDocs[$normalized])) {
+            $approvedCount++;
+        } else {
+            $missing[] = $reqDoc;
+        }
+    }
+
+    $compliant = count($missing) === 0;
+
+    return [
+        'compliant' => $compliant,
+        'username' => $username,
+        'total' => count($requiredDocuments),
+        'approved' => $approvedCount,
+        'missing' => $missing
+    ];
+}
+
+function buildPortalUrl(): string
+{
+    if (defined('PORTAL_URL') && trim((string)PORTAL_URL) !== '') {
+        return trim((string)PORTAL_URL);
+    }
+    $proto = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https')) ? 'https' : 'http';
+    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $path = dirname($_SERVER['SCRIPT_NAME'] ?? '');
+    $base = preg_replace('#/api$#', '/web', str_replace('\\', '/', $path));
+    return $proto . '://' . $host . rtrim((string)$base, '/\\') . '/index.html';
+}
+
+function sendStudentCredentialsEmail(string $toEmail, string $studentName, string $username, string $pin, string $teacherName = 'Teacher Coordinator', string $portalUrl = ''): bool
+{
+    if (empty($toEmail) || !filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+
+    $subject = "TSHS Work Immersion Portal - Account Credentials for " . $studentName;
+
+    if ($portalUrl === '') {
+        $portalUrl = buildPortalUrl();
+    }
+
+    $htmlContent = '<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Student Account Credentials</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background-color: #f1f5f9; margin: 0; padding: 24px; color: #1e293b; }
+    .email-container { max-width: 580px; margin: 0 auto; background: #ffffff; border-radius: 12px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08); }
+    .email-header { background: linear-gradient(135deg, #182f4c 0%, #1e3a5f 100%); color: #ffffff; padding: 28px 24px; text-align: center; }
+    .email-header h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+    .email-header p { margin: 6px 0 0; font-size: 13px; opacity: 0.9; }
+    .email-body { padding: 30px 24px; }
+    .greeting { font-size: 16px; font-weight: 700; color: #0f172a; margin-bottom: 12px; }
+    .intro-text { font-size: 13.5px; line-height: 1.6; color: #475569; margin-bottom: 20px; }
+    .creds-card { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; padding: 18px 20px; margin: 20px 0; }
+    .cred-row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px dashed #e2e8f0; font-size: 13.5px; }
+    .cred-row:last-child { border-bottom: none; }
+    .cred-label { color: #64748b; font-weight: 600; font-size: 12.5px; }
+    .cred-val { color: #0f172a; font-weight: 700; font-family: monospace; font-size: 14px; }
+    .pin-val { color: #2563eb; font-size: 17px; letter-spacing: 3px; }
+    .action-row { text-align: center; margin: 26px 0 16px; }
+    .btn-portal { display: inline-block; background: #182f4c; color: #ffffff !important; padding: 12px 30px; font-size: 14px; font-weight: 700; text-decoration: none; border-radius: 8px; box-shadow: 0 2px 8px rgba(24, 47, 76, 0.25); }
+    .note-text { font-size: 12px; color: #64748b; text-align: center; margin-top: 14px; line-height: 1.4; }
+    .email-footer { padding: 16px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 11.5px; color: #94a3b8; text-align: center; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="email-container">
+    <div class="email-header">
+      <h1>Tagoloan Senior High School</h1>
+      <p>Work Immersion Management Portal</p>
+    </div>
+    <div class="email-body">
+      <div class="greeting">Hello, ' . htmlspecialchars($studentName) . '!</div>
+      <p class="intro-text">
+        Your teacher coordinator, <strong>' . htmlspecialchars($teacherName) . '</strong>, has created your student portal account for the TSHS Work Immersion Program. You can now access your immersion portal with the credentials below:
+      </p>
+      <div class="creds-card">
+        <div class="cred-row">
+          <span class="cred-label">Login Username:</span>
+          <span class="cred-val">' . htmlspecialchars($username) . '</span>
+        </div>
+        <div class="cred-row">
+          <span class="cred-label">Registered Gmail / Email:</span>
+          <span class="cred-val">' . htmlspecialchars($toEmail) . '</span>
+        </div>
+        <div class="cred-row">
+          <span class="cred-label">4-Digit Security PIN:</span>
+          <span class="cred-val pin-val">' . htmlspecialchars($pin) . '</span>
+        </div>
+      </div>
+      <div class="action-row">
+        <a href="' . htmlspecialchars($portalUrl) . '" class="btn-portal">Open Work Immersion Portal</a>
+      </div>
+      <p class="note-text">
+        Please keep your login credentials secure. Once logged in, you can record daily attendance (DTR), log time in/out, submit learning journals, and upload required immersion documents.
+      </p>
+    </div>
+    <div class="email-footer">
+      Tagoloan Senior High School &bull; Senior High School Immersion Department<br>
+      This is an automated notification. Please do not reply directly to this email.
+    </div>
+  </div>
+</body>
+</html>';
+
+    $mailerFile = __DIR__ . '/lib/SMTPMailer.php';
+    if (file_exists($mailerFile)) {
+        require_once $mailerFile;
+        $mailer = new SMTPMailer();
+        $res = $mailer->send($toEmail, $subject, $htmlContent);
+        return (bool)($res['success'] ?? false);
+    }
+
+    $fromEmail = defined('MAIL_FROM_EMAIL') ? MAIL_FROM_EMAIL : 'noreply@tshs.edu.ph';
+    $fromName  = defined('MAIL_FROM_NAME')  ? MAIL_FROM_NAME  : 'TSHS Work Immersion';
+
+    $headers = [
+        'MIME-Version: 1.0',
+        'Content-type: text/html; charset=UTF-8',
+        'From: ' . $fromName . ' <' . $fromEmail . '>',
+        'Reply-To: ' . $fromEmail,
+        'X-Mailer: PHP/' . phpversion()
+    ];
+
+    $sent = @mail($toEmail, $subject, $htmlContent, implode("\r\n", $headers));
+    return (bool) $sent;
+}
+
+/**
+ * Permanently delete a student user account, student profile, and associated records across all linked tables.
+ * Safety guard: user deletion is strictly scoped to role = 'student'.
+ */
+function deleteStudentAccountCascade(PDO $pdo, array $target): array
+{
+    $inputProfileId = isset($target['profileId']) ? (int)$target['profileId'] : (isset($target['profile_id']) ? (int)$target['profile_id'] : (isset($target['id']) && is_numeric($target['id']) ? (int)$target['id'] : 0));
+    $inputUserId = isset($target['userId']) ? (int)$target['userId'] : (isset($target['user_id']) ? (int)$target['user_id'] : 0);
+    $inputUsername = trim((string)($target['username'] ?? ''));
+    $inputEmail = trim((string)($target['email'] ?? ''));
+    $inputFullName = trim((string)($target['fullName'] ?? ($target['full_name'] ?? ($target['name'] ?? ''))));
+    $inputLrn = trim((string)($target['lrn'] ?? ''));
+
+    // Sets of identifiers to accumulate across multi-pass resolution
+    $profileIds = $inputProfileId > 0 ? [$inputProfileId] : [];
+    $userIds    = $inputUserId > 0 ? [$inputUserId] : [];
+    $usernames  = $inputUsername !== '' ? [$inputUsername] : [];
+    $emails     = $inputEmail !== '' ? [$inputEmail] : [];
+    $fullNames  = $inputFullName !== '' ? [$inputFullName] : [];
+    $lrns       = $inputLrn !== '' ? [$inputLrn] : [];
+
+    if (isset($target['id']) && is_numeric($target['id'])) {
+        $rawNum = (int)$target['id'];
+        if ($rawNum > 0) {
+            $profileIds[] = $rawNum;
+            try {
+                $st = $pdo->prepare("SELECT id FROM users WHERE id = ? AND LOWER(TRIM(role)) = 'student' LIMIT 1");
+                $st->execute([$rawNum]);
+                if ($st->fetchColumn()) {
+                    $userIds[] = $rawNum;
+                }
+            } catch (Throwable $e) {}
+        }
+    }
+
+    // Multi-pass resolution: resolve connected identifiers across student_profiles and users
+    for ($pass = 0; $pass < 3; $pass++) {
+        $beforeHash = md5(json_encode([$profileIds, $userIds, $usernames, $emails, $fullNames, $lrns]));
+
+        // 1. Resolve student_profiles rows
+        $profileConds = [];
+        $profileParams = [];
+        if (!empty($profileIds)) {
+            $ph = implode(',', array_fill(0, count($profileIds), '?'));
+            $profileConds[] = "id IN ({$ph})";
+            $profileParams = array_merge($profileParams, $profileIds);
+        }
+        if (!empty($userIds)) {
+            $ph = implode(',', array_fill(0, count($userIds), '?'));
+            $profileConds[] = "user_id IN ({$ph})";
+            $profileParams = array_merge($profileParams, $userIds);
+        }
+        if (!empty($lrns)) {
+            $ph = implode(',', array_fill(0, count($lrns), '?'));
+            $profileConds[] = "lrn IN ({$ph})";
+            $profileParams = array_merge($profileParams, $lrns);
+        }
+        if (!empty($emails)) {
+            $ph = implode(',', array_fill(0, count($emails), 'LOWER(TRIM(?))'));
+            $profileConds[] = "LOWER(TRIM(email)) IN ({$ph})";
+            $profileParams = array_merge($profileParams, $emails);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $profileConds[] = "LOWER(TRIM(full_name)) IN ({$ph})";
+            $profileParams = array_merge($profileParams, $fullNames);
+        }
+
+        if (!empty($profileConds)) {
+            try {
+                $sql = "SELECT id, user_id, full_name, lrn, email FROM student_profiles WHERE " . implode(' OR ', $profileConds);
+                $st = $pdo->prepare($sql);
+                $st->execute($profileParams);
+                while ($row = $st->fetch(PDO::FETCH_ASSOC)) {
+                    $pId = (int)$row['id'];
+                    if ($pId > 0) $profileIds[] = $pId;
+                    if (!empty($row['user_id'])) $userIds[] = (int)$row['user_id'];
+                    if (!empty($row['lrn'])) $lrns[] = trim((string)$row['lrn']);
+                    if (!empty($row['full_name'])) $fullNames[] = trim((string)$row['full_name']);
+                    if (!empty($row['email'])) $emails[] = trim((string)$row['email']);
+                }
+            } catch (Throwable $e) {}
+        }
+
+        // 2. Resolve users rows (strictly role = 'student')
+        $userConds = [];
+        $userParams = [];
+        if (!empty($userIds)) {
+            $ph = implode(',', array_fill(0, count($userIds), '?'));
+            $userConds[] = "id IN ({$ph})";
+            $userParams = array_merge($userParams, $userIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $userConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $userParams = array_merge($userParams, $usernames);
+        }
+        if (!empty($emails)) {
+            $ph = implode(',', array_fill(0, count($emails), 'LOWER(TRIM(?))'));
+            $userConds[] = "LOWER(TRIM(email)) IN ({$ph})";
+            $userParams = array_merge($userParams, $emails);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $userConds[] = "LOWER(TRIM(full_name)) IN ({$ph})";
+            $userParams = array_merge($userParams, $fullNames);
+
+            $guessed = [];
+            foreach ($fullNames as $fn) {
+                $g1 = strtolower(trim((string)preg_replace('/[^a-zA-Z0-9]+/', '.', $fn), '.'));
+                $g2 = strtolower(str_replace(' ', '', $fn));
+                if ($g1 !== '') $guessed[] = $g1;
+                if ($g2 !== '') $guessed[] = $g2;
+            }
+            if (!empty($guessed)) {
+                $gPh = implode(',', array_fill(0, count($guessed), 'LOWER(TRIM(?))'));
+                $userConds[] = "LOWER(TRIM(username)) IN ({$gPh})";
+                $userParams = array_merge($userParams, $guessed);
+            }
+        }
+
+        if (!empty($userConds)) {
+            try {
+                $sql = "SELECT id, username, full_name, email FROM users WHERE LOWER(TRIM(role)) = 'student' AND (" . implode(' OR ', $userConds) . ")";
+                $st = $pdo->prepare($sql);
+                $st->execute($userParams);
+                while ($row = $st->fetch(PDO::FETCH_ASSOC)) {
+                    $uId = (int)$row['id'];
+                    if ($uId > 0) $userIds[] = $uId;
+                    if (!empty($row['username'])) $usernames[] = trim((string)$row['username']);
+                    if (!empty($row['full_name'])) $fullNames[] = trim((string)$row['full_name']);
+                    if (!empty($row['email'])) $emails[] = trim((string)$row['email']);
+                }
+            } catch (Throwable $e) {}
+        }
+
+        // Deduplicate
+        $profileIds = array_values(array_unique(array_filter($profileIds, fn($v) => $v > 0)));
+        $userIds    = array_values(array_unique(array_filter($userIds, fn($v) => $v > 0)));
+        $usernames  = array_values(array_unique(array_filter(array_map('trim', $usernames), fn($v) => $v !== '')));
+        $emails     = array_values(array_unique(array_filter(array_map('trim', $emails), fn($v) => $v !== '')));
+        $fullNames  = array_values(array_unique(array_filter(array_map('trim', $fullNames), fn($v) => $v !== '')));
+        $lrns       = array_values(array_unique(array_filter(array_map('trim', $lrns), fn($v) => $v !== '')));
+
+        $afterHash = md5(json_encode([$profileIds, $userIds, $usernames, $emails, $fullNames, $lrns]));
+        if ($beforeHash === $afterHash) {
+            break;
+        }
+    }
+
+    // Critical security guard: ensure userIds are strictly student role
+    if (!empty($userIds)) {
+        $uPh = implode(',', array_fill(0, count($userIds), '?'));
+        $st = $pdo->prepare("SELECT id FROM users WHERE id IN ({$uPh}) AND LOWER(TRIM(role)) = 'student'");
+        $st->execute($userIds);
+        $userIds = array_values(array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN)));
+    }
+
+    $allStudentIds = array_values(array_unique(array_merge($profileIds, $userIds)));
+
+    $execSafe = function (string $sql, array $params = []) use ($pdo): int {
+        try {
+            $st = $pdo->prepare($sql);
+            $st->execute($params);
+            return $st->rowCount();
+        } catch (Throwable $e) {
+            return 0;
+        }
+    };
+
+    $prevFk = $pdo->query("SELECT @@FOREIGN_KEY_CHECKS")->fetchColumn();
+    try {
+        $pdo->exec("SET FOREIGN_KEY_CHECKS = 0");
+
+        // 1. activity_attachments & activity_submissions
+        if (!empty($allStudentIds) || !empty($usernames)) {
+            $subConds = [];
+            $subParams = [];
+            if (!empty($allStudentIds)) {
+                $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+                $subConds[] = "student_id IN ({$ph})";
+                $subParams = array_merge($subParams, $allStudentIds);
+            }
+            if (!empty($usernames)) {
+                $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+                $subConds[] = "LOWER(TRIM(student_username)) IN ({$ph})";
+                $subParams = array_merge($subParams, $usernames);
+            }
+            $subIds = [];
+            try {
+                $st = $pdo->prepare("SELECT id FROM activity_submissions WHERE " . implode(' OR ', $subConds));
+                $st->execute($subParams);
+                $subIds = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+            } catch (Throwable $e) {}
+
+            if (!empty($subIds)) {
+                $ph = implode(',', array_fill(0, count($subIds), '?'));
+                $execSafe("DELETE FROM activity_attachments WHERE submission_id IN ({$ph})", $subIds);
+            }
+            $execSafe("DELETE FROM activity_submissions WHERE " . implode(' OR ', $subConds), $subParams);
+        }
+
+        // 2. flagged_attendance & dtr_records
+        $dtrConds = [];
+        $dtrParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $dtrConds[] = "student_id IN ({$ph})";
+            $dtrParams = array_merge($dtrParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $dtrConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $dtrParams = array_merge($dtrParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $dtrConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $dtrParams = array_merge($dtrParams, $fullNames);
+        }
+        if (!empty($lrns)) {
+            $ph = implode(',', array_fill(0, count($lrns), '?'));
+            $dtrConds[] = "lrn IN ({$ph})";
+            $dtrParams = array_merge($dtrParams, $lrns);
+        }
+        if (!empty($dtrConds)) {
+            $dtrIds = [];
+            try {
+                $st = $pdo->prepare("SELECT id FROM dtr_records WHERE " . implode(' OR ', $dtrConds));
+                $st->execute($dtrParams);
+                $dtrIds = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+            } catch (Throwable $e) {}
+
+            $flaggedConds = [];
+            $flaggedParams = [];
+            if (!empty($dtrIds)) {
+                $ph = implode(',', array_fill(0, count($dtrIds), '?'));
+                $flaggedConds[] = "dtr_record_id IN ({$ph})";
+                $flaggedParams = array_merge($flaggedParams, $dtrIds);
+            }
+            if (!empty($allStudentIds)) {
+                $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+                $flaggedConds[] = "student_id IN ({$ph})";
+                $flaggedParams = array_merge($flaggedParams, $allStudentIds);
+            }
+            if (!empty($usernames)) {
+                $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+                $flaggedConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+                $flaggedParams = array_merge($flaggedParams, $usernames);
+            }
+            if (!empty($fullNames)) {
+                $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+                $flaggedConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+                $flaggedParams = array_merge($flaggedParams, $fullNames);
+            }
+            if (!empty($flaggedConds)) {
+                $execSafe("DELETE FROM flagged_attendance WHERE " . implode(' OR ', $flaggedConds), $flaggedParams);
+            }
+            $execSafe("DELETE FROM dtr_records WHERE " . implode(' OR ', $dtrConds), $dtrParams);
+        }
+
+        // 3. evaluations
+        $evalConds = [];
+        $evalParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $evalConds[] = "student_id IN ({$ph})";
+            $evalParams = array_merge($evalParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $evalConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $evalParams = array_merge($evalParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $evalConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $evalParams = array_merge($evalParams, $fullNames);
+        }
+        if (!empty($evalConds)) {
+            $execSafe("DELETE FROM evaluations WHERE " . implode(' OR ', $evalConds), $evalParams);
+        }
+
+        // 4. files
+        $fileConds = [];
+        $fileParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $fileConds[] = "student_id IN ({$ph})";
+            $fileParams = array_merge($fileParams, $allStudentIds);
+        }
+        $fileUserMatches = array_values(array_unique(array_merge($usernames, array_map('strval', $userIds))));
+        if (!empty($fileUserMatches)) {
+            $ph = implode(',', array_fill(0, count($fileUserMatches), 'LOWER(TRIM(?))'));
+            $fileConds[] = "LOWER(TRIM(user_id)) IN ({$ph})";
+            $fileParams = array_merge($fileParams, $fileUserMatches);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $fileConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $fileParams = array_merge($fileParams, $fullNames);
+        }
+        if (!empty($fileConds)) {
+            $execSafe("DELETE FROM files WHERE " . implode(' OR ', $fileConds), $fileParams);
+        }
+
+        // 5. late_time_in_reasons
+        $lateConds = [];
+        $lateParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $lateConds[] = "student_id IN ({$ph})";
+            $lateParams = array_merge($lateParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $lateConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $lateParams = array_merge($lateParams, $usernames);
+        }
+        if (!empty($lateConds)) {
+            $execSafe("DELETE FROM late_time_in_reasons WHERE " . implode(' OR ', $lateConds), $lateParams);
+        }
+
+        // 6. student_assignments
+        $assignConds = [];
+        $assignParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $assignConds[] = "student_id IN ({$ph})";
+            $assignParams = array_merge($assignParams, $allStudentIds);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $assignConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $assignParams = array_merge($assignParams, $fullNames);
+        }
+        if (!empty($assignConds)) {
+            $execSafe("DELETE FROM student_assignments WHERE " . implode(' OR ', $assignConds), $assignParams);
+        }
+
+        // 7. student_faces
+        $facesConds = [];
+        $facesParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $facesConds[] = "student_id IN ({$ph})";
+            $facesParams = array_merge($facesParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $facesConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $facesParams = array_merge($facesParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $facesConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $facesParams = array_merge($facesParams, $fullNames);
+        }
+        if (!empty($facesConds)) {
+            $execSafe("DELETE FROM student_faces WHERE " . implode(' OR ', $facesConds), $facesParams);
+        }
+
+        // 8. student_information_sheets
+        $sisConds = [];
+        $sisParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $sisConds[] = "student_id IN ({$ph})";
+            $sisParams = array_merge($sisParams, $allStudentIds);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $sisConds[] = "LOWER(TRIM(name)) IN ({$ph})";
+            $sisParams = array_merge($sisParams, $fullNames);
+        }
+        if (!empty($sisConds)) {
+            $execSafe("DELETE FROM student_information_sheets WHERE " . implode(' OR ', $sisConds), $sisParams);
+        }
+
+        // 9. supervisor_feedback
+        $feedConds = [];
+        $feedParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $feedConds[] = "student_id IN ({$ph})";
+            $feedParams = array_merge($feedParams, $allStudentIds);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $feedConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $feedParams = array_merge($feedParams, $fullNames);
+        }
+        if (!empty($feedConds)) {
+            $execSafe("DELETE FROM supervisor_feedback WHERE " . implode(' OR ', $feedConds), $feedParams);
+        }
+
+        // 10. accomplishment_reports
+        $arConds = [];
+        $arParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $arConds[] = "student_id IN ({$ph})";
+            $arParams = array_merge($arParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $arConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $arParams = array_merge($arParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $arConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $arParams = array_merge($arParams, $fullNames);
+        }
+        if (!empty($arConds)) {
+            $execSafe("DELETE FROM accomplishment_reports WHERE " . implode(' OR ', $arConds), $arParams);
+        }
+
+        // 11. accomplishment_journals
+        $ajConds = [];
+        $ajParams = [];
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $ajConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $ajParams = array_merge($ajParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $ajConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $ajParams = array_merge($ajParams, $fullNames);
+        }
+        if (!empty($ajConds)) {
+            $execSafe("DELETE FROM accomplishment_journals WHERE " . implode(' OR ', $ajConds), $ajParams);
+        }
+
+        // 12. absence_reasons
+        $absConds = [];
+        $absParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $absConds[] = "student_id IN ({$ph})";
+            $absParams = array_merge($absParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $absConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $absParams = array_merge($absParams, $usernames);
+        }
+        if (!empty($absConds)) {
+            $execSafe("DELETE FROM absence_reasons WHERE " . implode(' OR ', $absConds), $absParams);
+        }
+
+        // 13. attendance
+        $attConds = [];
+        $attParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $attConds[] = "student_id IN ({$ph})";
+            $attParams = array_merge($attParams, $allStudentIds);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $attConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $attParams = array_merge($attParams, $fullNames);
+        }
+        if (!empty($attConds)) {
+            $execSafe("DELETE FROM attendance WHERE " . implode(' OR ', $attConds), $attParams);
+        }
+
+        // 14. company_transfers
+        $transConds = [];
+        $transParams = [];
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $transConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $transParams = array_merge($transParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $transConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $transParams = array_merge($transParams, $fullNames);
+        }
+        if (!empty($transConds)) {
+            $execSafe("DELETE FROM company_transfers WHERE " . implode(' OR ', $transConds), $transParams);
+        }
+
+        // 15. final_grades
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $execSafe("DELETE FROM final_grades WHERE student_id IN ({$ph})", $allStudentIds);
+        }
+
+        // 16. portfolio_activities
+        $paConds = [];
+        $paParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $paConds[] = "student_id IN ({$ph})";
+            $paParams = array_merge($paParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $paConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $paParams = array_merge($paParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $paConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $paParams = array_merge($paParams, $fullNames);
+        }
+        if (!empty($paConds)) {
+            $execSafe("DELETE FROM portfolio_activities WHERE " . implode(' OR ', $paConds), $paParams);
+        }
+
+        // 17. portfolio_clearances
+        $pcConds = [];
+        $pcParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $pcConds[] = "student_id IN ({$ph})";
+            $pcParams = array_merge($pcParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $pcConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $pcParams = array_merge($pcParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $pcConds[] = "LOWER(TRIM(student_name)) IN ({$ph})";
+            $pcParams = array_merge($pcParams, $fullNames);
+        }
+        if (!empty($pcConds)) {
+            $execSafe("DELETE FROM portfolio_clearances WHERE " . implode(' OR ', $pcConds), $pcParams);
+        }
+
+        // 18. portfolio_reflections
+        $prConds = [];
+        $prParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $prConds[] = "student_id IN ({$ph})";
+            $prParams = array_merge($prParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $prConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $prParams = array_merge($prParams, $usernames);
+        }
+        if (!empty($prConds)) {
+            $execSafe("DELETE FROM portfolio_reflections WHERE " . implode(' OR ', $prConds), $prParams);
+        }
+
+        // 19. student_job_descriptions
+        $jdConds = [];
+        $jdParams = [];
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $jdConds[] = "student_id IN ({$ph})";
+            $jdParams = array_merge($jdParams, $allStudentIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $jdConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $jdParams = array_merge($jdParams, $usernames);
+        }
+        if (!empty($jdConds)) {
+            $execSafe("DELETE FROM student_job_descriptions WHERE " . implode(' OR ', $jdConds), $jdParams);
+        }
+
+        // 20. student_roster_imports
+        $riConds = [];
+        $riParams = [];
+        if (!empty($lrns)) {
+            $ph = implode(',', array_fill(0, count($lrns), '?'));
+            $riConds[] = "lrn IN ({$ph})";
+            $riParams = array_merge($riParams, $lrns);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $riConds[] = "LOWER(TRIM(full_name)) IN ({$ph})";
+            $riParams = array_merge($riParams, $fullNames);
+        }
+        if (!empty($riConds)) {
+            $execSafe("DELETE FROM student_roster_imports WHERE " . implode(' OR ', $riConds), $riParams);
+        }
+
+        // 21. student_teacher_assignments
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $execSafe("DELETE FROM student_teacher_assignments WHERE student_id IN ({$ph})", $allStudentIds);
+        }
+
+        // 22. supervisor_evaluations
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $execSafe("DELETE FROM supervisor_evaluations WHERE student_id IN ({$ph})", $allStudentIds);
+        }
+
+        // 23. teacher_evaluations
+        if (!empty($allStudentIds)) {
+            $ph = implode(',', array_fill(0, count($allStudentIds), '?'));
+            $execSafe("DELETE FROM teacher_evaluations WHERE student_id IN ({$ph})", $allStudentIds);
+        }
+
+        // 24. announcement_recipients
+        $arConds = [];
+        $arParams = [];
+        if (!empty($userIds)) {
+            $ph = implode(',', array_fill(0, count($userIds), '?'));
+            $arConds[] = "user_id IN ({$ph})";
+            $arParams = array_merge($arParams, $userIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $arConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $arParams = array_merge($arParams, $usernames);
+        }
+        if (!empty($arConds)) {
+            $execSafe("DELETE FROM announcement_recipients WHERE " . implode(' OR ', $arConds), $arParams);
+        }
+
+        // 25. notifications
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $execSafe("DELETE FROM notifications WHERE LOWER(TRIM(username)) IN ({$ph})", $usernames);
+        }
+
+        // 26. student_profiles
+        $deletedProfile = false;
+        $spConds = [];
+        $spParams = [];
+        if (!empty($profileIds)) {
+            $ph = implode(',', array_fill(0, count($profileIds), '?'));
+            $spConds[] = "id IN ({$ph})";
+            $spParams = array_merge($spParams, $profileIds);
+        }
+        if (!empty($userIds)) {
+            $ph = implode(',', array_fill(0, count($userIds), '?'));
+            $spConds[] = "user_id IN ({$ph})";
+            $spParams = array_merge($spParams, $userIds);
+        }
+        if (!empty($lrns)) {
+            $ph = implode(',', array_fill(0, count($lrns), '?'));
+            $spConds[] = "lrn IN ({$ph})";
+            $spParams = array_merge($spParams, $lrns);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $spConds[] = "LOWER(TRIM(full_name)) IN ({$ph})";
+            $spParams = array_merge($spParams, $fullNames);
+        }
+        if (!empty($emails)) {
+            $ph = implode(',', array_fill(0, count($emails), 'LOWER(TRIM(?))'));
+            $spConds[] = "LOWER(TRIM(email)) IN ({$ph})";
+            $spParams = array_merge($spParams, $emails);
+        }
+        if (!empty($spConds)) {
+            $deletedProfile = ($execSafe("DELETE FROM student_profiles WHERE " . implode(' OR ', $spConds), $spParams) > 0);
+        }
+
+        // 27. users (STRICTLY role = 'student')
+        $deletedUser = false;
+        $uConds = [];
+        $uParams = [];
+        if (!empty($userIds)) {
+            $ph = implode(',', array_fill(0, count($userIds), '?'));
+            $uConds[] = "id IN ({$ph})";
+            $uParams = array_merge($uParams, $userIds);
+        }
+        if (!empty($usernames)) {
+            $ph = implode(',', array_fill(0, count($usernames), 'LOWER(TRIM(?))'));
+            $uConds[] = "LOWER(TRIM(username)) IN ({$ph})";
+            $uParams = array_merge($uParams, $usernames);
+        }
+        if (!empty($fullNames)) {
+            $ph = implode(',', array_fill(0, count($fullNames), 'LOWER(TRIM(?))'));
+            $uConds[] = "LOWER(TRIM(full_name)) IN ({$ph})";
+            $uParams = array_merge($uParams, $fullNames);
+        }
+        if (!empty($emails)) {
+            $ph = implode(',', array_fill(0, count($emails), 'LOWER(TRIM(?))'));
+            $uConds[] = "LOWER(TRIM(email)) IN ({$ph})";
+            $uParams = array_merge($uParams, $emails);
+        }
+        if (!empty($uConds)) {
+            $deletedUser = ($execSafe("DELETE FROM users WHERE LOWER(TRIM(role)) = 'student' AND (" . implode(' OR ', $uConds) . ")", $uParams) > 0);
+        }
+
+        return [
+            'profileIds'     => $profileIds,
+            'userIds'        => $userIds,
+            'usernames'      => $usernames,
+            'fullNames'      => $fullNames,
+            'emails'         => $emails,
+            'lrns'           => $lrns,
+            'deletedProfile' => $deletedProfile,
+            'deletedUser'    => $deletedUser,
+        ];
+    } finally {
+        $restoreVal = ($prevFk === '0' || $prevFk === 0) ? '0' : '1';
+        try { $pdo->exec("SET FOREIGN_KEY_CHECKS = {$restoreVal}"); } catch (Throwable $e) {}
+    }
+}
+
+function ensureStudentProfileNameColumns(PDO $pdo): void
+{
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+    $checked = true;
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN first_name VARCHAR(100) NULL AFTER full_name"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN middle_name VARCHAR(100) NULL AFTER first_name"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN last_name VARCHAR(100) NULL AFTER middle_name"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN suffix VARCHAR(20) NULL AFTER last_name"); } catch (Throwable $e) {}
+}
+
+function formatFormalTitleCase(?string $value): string
+{
+    $str = trim((string)$value);
+    if ($str === '') {
+        return '';
+    }
+    $str = preg_replace('/\s+/u', ' ', $str) ?? $str;
+    $out = '';
+    $capitalizeNext = true;
+    $len = function_exists('mb_strlen') ? mb_strlen($str, 'UTF-8') : strlen($str);
+    for ($i = 0; $i < $len; $i++) {
+        $ch = function_exists('mb_substr') ? mb_substr($str, $i, 1, 'UTF-8') : $str[$i];
+        if (preg_match('/[\s\-\/\(\)\.,]/u', $ch)) {
+            $out .= $ch;
+            $capitalizeNext = true;
+        } elseif (preg_match('/\p{L}/u', $ch)) {
+            if ($capitalizeNext) {
+                $out .= function_exists('mb_strtoupper') ? mb_strtoupper($ch, 'UTF-8') : strtoupper($ch);
+            } else {
+                $out .= function_exists('mb_strtolower') ? mb_strtolower($ch, 'UTF-8') : strtolower($ch);
+            }
+            $capitalizeNext = false;
+        } else {
+            $out .= $ch;
+            if ($ch === "'" || preg_match('/[0-9]/', $ch)) {
+                $capitalizeNext = false;
+            } else {
+                $capitalizeNext = true;
+            }
+        }
+    }
+    return $out;
+}
+
+function resolvePersonNameParts(array $input, array $fallback = []): array
+{
+    $hasExplicitParts = array_key_exists('firstName', $input) || array_key_exists('first_name', $input)
+        || array_key_exists('middleName', $input) || array_key_exists('middle_name', $input)
+        || array_key_exists('lastName', $input) || array_key_exists('last_name', $input)
+        || array_key_exists('suffix', $input);
+
+    $firstName = trim((string)($input['firstName'] ?? ($input['first_name'] ?? ($fallback['first_name'] ?? ($fallback['firstName'] ?? '')))));
+    $middleName = trim((string)($input['middleName'] ?? ($input['middle_name'] ?? ($fallback['middle_name'] ?? ($fallback['middleName'] ?? '')))));
+    $lastName = trim((string)($input['lastName'] ?? ($input['last_name'] ?? ($fallback['last_name'] ?? ($fallback['lastName'] ?? '')))));
+    $suffix = trim((string)($input['suffix'] ?? ($fallback['suffix'] ?? '')));
+    if ($suffix === 'None') {
+        $suffix = '';
+    }
+    $fullName = trim((string)($input['fullName'] ?? ($input['full_name'] ?? ($fallback['full_name'] ?? ($fallback['fullName'] ?? '')))));
+
+    if (($hasExplicitParts && ($firstName !== '' || $lastName !== '')) || ($fullName === '' && ($firstName !== '' || $lastName !== ''))) {
+        $fullName = trim(implode(' ', array_filter([$firstName, $middleName, $lastName, $suffix], static fn($v) => $v !== '')));
+    } elseif ($fullName !== '' && $firstName === '' && $lastName === '') {
+        $suffixList = ['jr.', 'jr', 'sr.', 'sr', 'ii', 'iii', 'iv', 'v', 'vi'];
+        if (str_contains($fullName, ',')) {
+            [$lastPart, $restRaw] = explode(',', $fullName, 2);
+            $lastName = trim($lastPart);
+            $restParts = array_values(array_filter(preg_split('/\s+/', trim($restRaw)) ?: [], static fn($v) => $v !== ''));
+            if (count($restParts) > 1) {
+                $lastP = strtolower(rtrim(end($restParts), '.'));
+                if (in_array($lastP, $suffixList, true)) {
+                    $suffix = array_pop($restParts);
+                }
+            }
+            if (count($restParts) === 1) {
+                $firstName = $restParts[0];
+            } elseif (count($restParts) >= 2) {
+                $middleName = array_pop($restParts);
+                $firstName = implode(' ', $restParts);
+            }
+        } else {
+            $parts = array_values(array_filter(preg_split('/\s+/', $fullName) ?: [], static fn($v) => $v !== ''));
+            if (count($parts) > 1) {
+                $lastP = strtolower(rtrim(end($parts), '.'));
+                if (in_array($lastP, $suffixList, true)) {
+                    $suffix = array_pop($parts);
+                }
+            }
+            if (count($parts) === 1) {
+                $firstName = $parts[0];
+            } elseif (count($parts) === 2) {
+                $firstName = $parts[0];
+                $lastName = $parts[1];
+            } elseif (count($parts) === 3) {
+                $firstName = $parts[0];
+                $middleName = $parts[1];
+                $lastName = $parts[2];
+            } elseif (count($parts) > 3) {
+                $firstName = implode(' ', array_slice($parts, 0, count($parts) - 2));
+                $middleName = $parts[count($parts) - 2];
+                $lastName = end($parts);
+            }
+        }
+    }
+
+    $firstName = formatFormalTitleCase($firstName);
+    $middleName = formatFormalTitleCase($middleName);
+    $lastName = formatFormalTitleCase($lastName);
+    if (($hasExplicitParts && ($firstName !== '' || $lastName !== '')) || ($firstName !== '' || $lastName !== '')) {
+        $fullName = trim(implode(' ', array_filter([$firstName, $middleName, $lastName, $suffix], static fn($v) => $v !== '')));
+    } else {
+        $fullName = formatFormalTitleCase($fullName);
+    }
+
+    return [
+        'fullName'   => $fullName,
+        'firstName'  => $firstName,
+        'middleName' => $middleName,
+        'lastName'   => $lastName,
+        'suffix'     => $suffix,
+    ];
+}
+
+/**
+ * Sync existing published announcements (admin/school-wide and matching teacher/section/strand)
+ * into announcement_recipients and notifications for a student account, including newly created accounts.
+ */
+function syncAnnouncementsForStudent(PDO $pdo, array $studentContext): int
+{
+    $userId = (int)($studentContext['userId'] ?? ($studentContext['user_id'] ?? ($studentContext['id'] ?? 0)));
+    $username = trim((string)($studentContext['username'] ?? ''));
+
+    if ($username === '' && $userId <= 0) {
+        return 0;
+    }
+
+    // Resolve user row
+    $uStmt = $userId > 0
+        ? $pdo->prepare('SELECT id, username, email, full_name, role, section_assignment, track FROM users WHERE id = ? LIMIT 1')
+        : $pdo->prepare('SELECT id, username, email, full_name, role, section_assignment, track FROM users WHERE LOWER(TRIM(username)) = LOWER(?) LIMIT 1');
+    $uStmt->execute([$userId > 0 ? $userId : $username]);
+    $uRow = $uStmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($uRow) {
+        $userId = (int)$uRow['id'];
+        $username = trim((string)$uRow['username']);
+        if (strtolower(trim((string)($uRow['role'] ?? ''))) !== 'student') {
+            return 0;
+        }
+    } elseif ($username === '') {
+        return 0;
+    }
+
+    $stuEmail = trim((string)($studentContext['email'] ?? ($uRow['email'] ?? '')));
+    $stuFullName = trim((string)($studentContext['fullName'] ?? ($uRow['full_name'] ?? '')));
+
+    // Resolve student profile row for teacher/section/strand scoping
+    $spRow = null;
+    if ($userId > 0) {
+        $spQ = $pdo->prepare('SELECT * FROM student_profiles WHERE user_id = ? ORDER BY id DESC LIMIT 1');
+        $spQ->execute([$userId]);
+        $spRow = $spQ->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
+    if (!$spRow && $stuEmail !== '') {
+        $spQ = $pdo->prepare('SELECT * FROM student_profiles WHERE LOWER(email) = LOWER(?) ORDER BY id DESC LIMIT 1');
+        $spQ->execute([$stuEmail]);
+        $spRow = $spQ->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
+    if (!$spRow && $stuFullName !== '') {
+        $spQ = $pdo->prepare('SELECT * FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
+        $spQ->execute([$stuFullName]);
+        $spRow = $spQ->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
+
+    $stuTeacherId = (int)($studentContext['teacherId'] ?? ($spRow['teacher_id'] ?? 0));
+    $stuTeacherUser = strtolower(trim((string)($studentContext['teacherUsername'] ?? ($spRow['teacher_username'] ?? ''))));
+    $stuTeacherName = strtolower(trim((string)($studentContext['teacherName'] ?? ($spRow['teacher_name'] ?? ''))));
+    $stuSection = strtolower(trim((string)($studentContext['section'] ?? ($spRow['section'] ?? ($uRow['section_assignment'] ?? '')))));
+    $stuStrand = strtolower(trim((string)($studentContext['strand'] ?? ($spRow['strand'] ?? ''))));
+    $stuTrack = strtolower(trim((string)($studentContext['track'] ?? ($spRow['track'] ?? ($uRow['track'] ?? '')))));
+
+    $annStmt = $pdo->query("SELECT * FROM announcements WHERE LOWER(status) = 'published' ORDER BY id ASC");
+    $allAnns = $annStmt ? $annStmt->fetchAll(PDO::FETCH_ASSOC) : [];
+    if (empty($allAnns)) {
+        return 0;
+    }
+
+    $existingStmt = $pdo->prepare('SELECT announcement_id FROM announcement_recipients WHERE LOWER(TRIM(username)) = LOWER(?)');
+    $existingStmt->execute([$username]);
+    $existingIds = [];
+    foreach ($existingStmt->fetchAll(PDO::FETCH_COLUMN) as $aid) {
+        $existingIds[(int)$aid] = true;
+    }
+
+    $existingNotifStmt = $pdo->prepare("SELECT related_id FROM notifications WHERE LOWER(TRIM(username)) = LOWER(?) AND type = 'announcement' AND related_id IS NOT NULL");
+    $existingNotifStmt->execute([$username]);
+    $existingNotifIds = [];
+    foreach ($existingNotifStmt->fetchAll(PDO::FETCH_COLUMN) as $rid) {
+        $existingNotifIds[(string)$rid] = true;
+    }
+
+    $insRec = $pdo->prepare("
+        INSERT IGNORE INTO announcement_recipients (announcement_id, user_id, username, role, is_read)
+        VALUES (?, ?, ?, 'student', 0)
+    ");
+
+    $authorCache = [];
+    $resolveAuthor = static function (PDO $pdo, array $ann) use (&$authorCache): array {
+        $aId = (int)($ann['author_id'] ?? 0);
+        $aName = trim((string)($ann['author_name'] ?? ($ann['created_by'] ?? '')));
+        $cacheKey = $aId > 0 ? "id:{$aId}" : "name:" . strtolower($aName);
+        if (isset($authorCache[$cacheKey])) {
+            return $authorCache[$cacheKey];
+        }
+        $row = null;
+        if ($aId > 0) {
+            $q = $pdo->prepare('SELECT id, username, full_name, section_assignment FROM users WHERE id = ? LIMIT 1');
+            $q->execute([$aId]);
+            $row = $q->fetch(PDO::FETCH_ASSOC) ?: null;
+        }
+        if (!$row && $aName !== '') {
+            $q = $pdo->prepare('SELECT id, username, full_name, section_assignment FROM users WHERE LOWER(TRIM(username)) = LOWER(?) OR LOWER(TRIM(full_name)) = LOWER(?) LIMIT 1');
+            $q->execute([$aName, $aName]);
+            $row = $q->fetch(PDO::FETCH_ASSOC) ?: null;
+        }
+        $info = [
+            'id'       => $row ? (int)$row['id'] : $aId,
+            'username' => strtolower(trim((string)($row['username'] ?? ''))),
+            'fullName' => strtolower(trim((string)($row['full_name'] ?? $aName))),
+            'section'  => strtolower(trim((string)($row['section_assignment'] ?? ''))),
+        ];
+        $authorCache[$cacheKey] = $info;
+        return $info;
+    };
+
+    $added = 0;
+    foreach ($allAnns as $ann) {
+        $annId = (int)($ann['id'] ?? 0);
+        if ($annId <= 0 || isset($existingIds[$annId])) {
+            continue;
+        }
+
+        $authorRole = strtolower(trim((string)($ann['author_role'] ?? 'admin')));
+        $isTeacherAuthor = in_array($authorRole, ['teacher', 'teacher_adviser', 'teacher_monitor', 'adviser', 'monitor'], true);
+        $aud = strtolower(trim((string)($ann['audience'] ?? '')));
+        $tType = strtolower(trim((string)($ann['target_type'] ?? 'all')));
+        $tVal = strtolower(trim((string)($ann['target_value'] ?? '')));
+
+        $eligible = false;
+        if (!$isTeacherAuthor) {
+            $eligible = (
+                $aud === 'all'
+                || $aud === 'everyone'
+                || str_contains($aud, 'student')
+                || ($tType === 'role' && in_array($tVal, ['student', 'students', 'all', 'everyone'], true))
+                || in_array($tVal, ['everyone', 'all', 'students', 'all designated students', 'all portal users'], true)
+                || ($aud === '' && in_array($tType, ['all', 'designated', ''], true) && ($tVal === '' || str_contains($tVal, 'student')))
+            );
+        } else {
+            if (in_array($tType, ['specific', 'individual'], true)) {
+                $eligible = false;
+            } else {
+                $authorInfo = $resolveAuthor($pdo, $ann);
+                $matchesTeacher = (
+                    ($stuTeacherId > 0 && $authorInfo['id'] > 0 && $stuTeacherId === $authorInfo['id'])
+                    || ($stuTeacherUser !== '' && $authorInfo['username'] !== '' && $stuTeacherUser === $authorInfo['username'])
+                    || ($stuTeacherName !== '' && $authorInfo['fullName'] !== '' && (
+                        $stuTeacherName === $authorInfo['fullName']
+                        || str_contains($stuTeacherName, $authorInfo['fullName'])
+                        || str_contains($authorInfo['fullName'], $stuTeacherName)
+                    ))
+                    || ($authorInfo['section'] !== '' && $stuSection !== '' && $authorInfo['section'] === $stuSection)
+                );
+                if ($matchesTeacher) {
+                    if ($tType === 'section' && $tVal !== '') {
+                        $eligible = ($stuSection !== '' && $stuSection === $tVal);
+                    } elseif ($tType === 'strand' && $tVal !== '') {
+                        $eligible = (
+                            ($stuStrand !== '' && ($stuStrand === $tVal || str_contains($stuStrand, $tVal)))
+                            || ($stuTrack !== '' && ($stuTrack === $tVal || str_contains($stuTrack, $tVal)))
+                        );
+                    } else {
+                        $eligible = true;
+                    }
+                }
+            }
+        }
+
+        if (!$eligible) {
+            continue;
+        }
+
+        try {
+            $insRec->execute([$annId, $userId > 0 ? $userId : null, $username]);
+            if (!isset($existingNotifIds[(string)$annId])) {
+                $authorLabel = trim((string)($ann['author_name'] ?? ($ann['created_by'] ?? 'Coordinator')));
+                $title = (string)($ann['title'] ?? 'System Announcement');
+                $msg = (string)($ann['message'] ?? '');
+                createNotification(
+                    $pdo,
+                    $username,
+                    'student',
+                    'announcement',
+                    "New Announcement: {$title}",
+                    "From {$authorLabel}: " . mb_strimwidth($msg, 0, 100, '...'),
+                    $annId
+                );
+                $existingNotifIds[(string)$annId] = true;
+            }
+            $added++;
+        } catch (Throwable $e) {}
+    }
+
+    return $added;
+}
+

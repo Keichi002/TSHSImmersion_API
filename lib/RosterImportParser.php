@@ -1,0 +1,386 @@
+<?php
+
+require_once __DIR__ . '/SimpleXlsxReader.php';
+
+class RosterImportParser {
+    /**
+     * Parses a roster file (.xlsx or .csv/.tsv) into normalized candidate student rows,
+     * automatically selecting the best worksheet and filtering out banners, overviews,
+     * formula errors, and Google Form setup guide rows.
+     *
+     * @return array{sheetName:string, rawRowCount:int, rows:array<int, array<string, mixed>>}
+     */
+    public static function parseFile(string $filepath): array {
+        $sheets = SimpleXlsxReader::parseAllSheets($filepath);
+        if (empty($sheets)) {
+            return ['sheetName' => '', 'rawRowCount' => 0, 'rows' => []];
+        }
+
+        $selected = self::selectBestSheet($sheets);
+        $rawRows = $selected['rows'];
+        if (empty($rawRows)) {
+            return ['sheetName' => $selected['name'], 'rawRowCount' => 0, 'rows' => []];
+        }
+
+        $headerIdx = $selected['headerIdx'];
+        $cols = $selected['columns'];
+        $parsed = self::extractRowsFromSheet($rawRows, $headerIdx, $cols);
+
+        return [
+            'sheetName' => $selected['name'],
+            'rawRowCount' => count($rawRows),
+            'rows' => $parsed,
+        ];
+    }
+
+    /**
+     * Detects student roster header columns in a candidate row.
+     * Returns null if the row does not represent a student roster header.
+     */
+    public static function detectHeaderColumns(array $candRow): ?array {
+        $normalized = array_map(
+            fn($cell) => strtolower(trim((string)preg_replace('/^\xEF\xBB\xBF/', '', (string)$cell))),
+            $candRow
+        );
+
+        // Explicitly reject Google Form Field Guide header row
+        $joined = implode(' | ', $normalized);
+        if (strpos($joined, 'form question') !== false || strpos($joined, 'recommended question type') !== false) {
+            return null;
+        }
+
+        $timestampIdx = -1;
+        $nameIdx = -1;
+        $lrnIdx = -1;
+        $emailIdx = -1;
+        $contactIdx = -1;
+        $trackIdx = -1;
+        $sectionIdx = -1;
+        $companyIdx = -1;
+
+        foreach ($normalized as $idx => $clean) {
+            if ($clean === '') {
+                continue;
+            }
+            if ($timestampIdx === -1 && preg_match('/submission\s*timestamp|^timestamp$|submitted\s*at|date\s*submitted/i', $clean)) {
+                $timestampIdx = $idx;
+            } elseif ($nameIdx === -1 && preg_match('/full\s*name|student\s*name|learner\s*name|^name$/i', $clean)) {
+                $nameIdx = $idx;
+            } elseif ($lrnIdx === -1 && preg_match('/learner\s*reference\s*number|learner\s*ref|\blrn\b|ref\s*no/i', $clean)) {
+                $lrnIdx = $idx;
+            } elseif ($emailIdx === -1 && preg_match('/contact\s*email|student\s*gmail|gmail|e?-?mail/i', $clean)) {
+                $emailIdx = $idx;
+            } elseif ($contactIdx === -1 && preg_match('/contact\s*no|contact\s*num|phone|mobile|cellphone|tel/i', $clean)) {
+                $contactIdx = $idx;
+            } elseif ($contactIdx === -1 && preg_match('/\bcontact\b/i', $clean)) {
+                $contactIdx = $idx;
+            } elseif ($trackIdx === -1 && preg_match('/track|strand/i', $clean)) {
+                $trackIdx = $idx;
+            } elseif ($sectionIdx === -1 && preg_match('/section/i', $clean)) {
+                $sectionIdx = $idx;
+            } elseif ($companyIdx === -1 && preg_match('/company|partner/i', $clean)) {
+                $companyIdx = $idx;
+            }
+        }
+
+        if ($nameIdx === -1 || $lrnIdx === -1 || $nameIdx === $lrnIdx) {
+            return null;
+        }
+
+        return [
+            'timestamp' => $timestampIdx,
+            'name' => $nameIdx,
+            'lrn' => $lrnIdx,
+            'email' => $emailIdx,
+            'contact' => $contactIdx,
+            'track' => $trackIdx,
+            'section' => $sectionIdx,
+            'company' => $companyIdx,
+        ];
+    }
+
+    private static function selectBestSheet(array $sheets): array {
+        $best = null;
+        $bestScore = PHP_INT_MIN;
+
+        foreach ($sheets as $sheet) {
+            $rawRows = $sheet['rows'] ?? [];
+            if (empty($rawRows)) {
+                continue;
+            }
+
+            $scanLimit = min(count($rawRows), 60);
+            $headerIdx = -1;
+            $columns = null;
+            for ($r = 0; $r < $scanLimit; $r++) {
+                $detected = self::detectHeaderColumns($rawRows[$r]);
+                if ($detected !== null) {
+                    $headerIdx = $r;
+                    $columns = $detected;
+                    break;
+                }
+            }
+
+            if ($columns === null) {
+                continue;
+            }
+
+            $extracted = self::extractRowsFromSheet($rawRows, $headerIdx, $columns);
+            $validCount = count(array_filter(
+                $extracted,
+                fn($item) => ($item['fullName'] ?? '') !== '' && ($item['lrn'] ?? '') !== ''
+            ));
+
+            $score = ($validCount * 10);
+            if (($sheet['state'] ?? 'visible') === 'visible') {
+                $score += 50;
+            }
+            if (($columns['email'] ?? -1) >= 0) {
+                $score += 20;
+            }
+
+            $sheetName = strtolower($sheet['name'] ?? '');
+            if (preg_match('/formatted\s*data|form[_\s]*responses|roster|student/i', $sheetName)) {
+                $score += 20;
+            }
+            if (preg_match('/dashboard|overview|form\s*setup|field\s*guide/i', $sheetName)) {
+                $score -= 40;
+            }
+
+            if ($score > $bestScore) {
+                $bestScore = $score;
+                $best = [
+                    'name' => $sheet['name'] ?? '',
+                    'rows' => $rawRows,
+                    'headerIdx' => $headerIdx,
+                    'columns' => $columns,
+                ];
+            }
+        }
+
+        if ($best !== null) {
+            return $best;
+        }
+
+        // Legacy fallback: take first non-empty visible sheet with default [0 => name, 1 => lrn, 2 => email]
+        $fallbackSheet = $sheets[0];
+        foreach ($sheets as $sheet) {
+            if (($sheet['state'] ?? 'visible') === 'visible' && !empty($sheet['rows'])) {
+                $fallbackSheet = $sheet;
+                break;
+            }
+        }
+
+        return [
+            'name' => $fallbackSheet['name'] ?? '',
+            'rows' => $fallbackSheet['rows'] ?? [],
+            'headerIdx' => 0,
+            'columns' => [
+                'timestamp' => -1,
+                'name' => 0,
+                'lrn' => 1,
+                'email' => 2,
+                'contact' => -1,
+                'track' => -1,
+                'section' => -1,
+                'company' => -1,
+            ],
+        ];
+    }
+
+    private static function extractRowsFromSheet(array $rows, int $headerRowIdx, array $cols): array {
+        $extracted = [];
+        $seenLrns = [];
+        $inNonStudentSection = false;
+        $total = count($rows);
+
+        for ($i = $headerRowIdx + 1; $i < $total; $i++) {
+            $row = $rows[$i];
+            $rowNum = $i + 1;
+
+            // Check if this row starts another valid roster header block (e.g. Form_Responses inside concatenated CSV)
+            $newHeader = self::detectHeaderColumns($row);
+            if ($newHeader !== null) {
+                $cols = $newHeader;
+                $inNonStudentSection = false;
+                continue;
+            }
+
+            if (self::startsNonStudentSection($row)) {
+                $inNonStudentSection = true;
+                continue;
+            }
+
+            if ($inNonStudentSection) {
+                continue;
+            }
+
+            $nameIdx = $cols['name'];
+            $lrnIdx = $cols['lrn'];
+            $emailIdx = $cols['email'];
+            $contactIdx = $cols['contact'];
+            $trackIdx = $cols['track'];
+            $sectionIdx = $cols['section'];
+            $companyIdx = $cols['company'];
+
+            $fullName = trim((string)($row[$nameIdx] ?? ''));
+            $rawLrn = trim((string)($row[$lrnIdx] ?? ''));
+            $lrn = SimpleXlsxReader::normalizeScientificInteger($rawLrn);
+            $email = $emailIdx >= 0 ? trim((string)($row[$emailIdx] ?? '')) : '';
+            $contactNumber = $contactIdx >= 0 ? trim((string)($row[$contactIdx] ?? '')) : '';
+            $track = ($trackIdx >= 0 && !empty($row[$trackIdx])) ? trim((string)$row[$trackIdx]) : '';
+            $section = ($sectionIdx >= 0 && !empty($row[$sectionIdx])) ? trim((string)$row[$sectionIdx]) : '';
+            $company = ($companyIdx >= 0 && !empty($row[$companyIdx])) ? trim((string)$row[$companyIdx]) : null;
+
+            // Skip secondary template header rows or banner/overview/guide rows
+            if (self::isNonStudentRow($row, $fullName, $lrn, $email)) {
+                continue;
+            }
+
+            // Fallback: inspect other cells in the row for an email address
+            if ($email === '') {
+                foreach ($row as $cIdx => $cellVal) {
+                    if ($cIdx === $nameIdx || $cIdx === $lrnIdx || $cIdx === ($cols['timestamp'] ?? -1)) {
+                        continue;
+                    }
+                    $candidate = preg_replace('/^mailto:/i', '', trim((string)$cellVal));
+                    if ($candidate !== '' && filter_var($candidate, FILTER_VALIDATE_EMAIL)) {
+                        $email = $candidate;
+                        break;
+                    }
+                }
+            } elseif (stripos($email, 'mailto:') === 0) {
+                $email = trim(substr($email, 7));
+            }
+
+            // Disambiguate email vs phone number
+            if ($email !== '' && strpos($email, '@') === false && preg_match('/^[0-9\-\+\s\(\)]+$/', $email)) {
+                if ($contactNumber === '') {
+                    $contactNumber = $email;
+                }
+                $email = '';
+            }
+            if ($contactNumber !== '' && strpos($contactNumber, '@') !== false) {
+                if ($email === '') {
+                    $email = $contactNumber;
+                }
+                $contactNumber = '';
+            }
+
+            if ($fullName === '' && $lrn === '' && $email === '') {
+                continue;
+            }
+
+            // Deduplicate repeated LRN rows across concatenated tabs in one upload
+            if ($lrn !== '') {
+                if (isset($seenLrns[$lrn])) {
+                    continue;
+                }
+                $seenLrns[$lrn] = true;
+            }
+
+            $extracted[] = [
+                'rowNum' => $rowNum,
+                'fullName' => $fullName,
+                'lrn' => $lrn,
+                'email' => $email,
+                'contactNumber' => $contactNumber,
+                'track' => $track,
+                'section' => $section,
+                'company' => $company,
+            ];
+        }
+
+        return $extracted;
+    }
+
+    private static function startsNonStudentSection(array $row): bool {
+        $nonEmpty = array_values(array_filter(array_map('trim', $row), fn($v) => $v !== ''));
+        if (empty($nonEmpty)) {
+            return false;
+        }
+        $first = strtolower($nonEmpty[0]);
+        $joined = strtolower(implode(' | ', $nonEmpty));
+
+        if (preg_match('/^(work immersion data \| overview|work immersion \| data overview|google form field guide|connect your form|data quality checks|data quality monitoring|total submissions|total students)\b/i', $first)) {
+            return true;
+        }
+        if (strpos($joined, 'form question') !== false && strpos($joined, 'recommended question type') !== false) {
+            return true;
+        }
+        return false;
+    }
+
+    private static function isNonStudentRow(array $row, string $fullName, string $lrn, string $email): bool {
+        $nameLower = strtolower(trim($fullName));
+        $lrnLower = strtolower(trim($lrn));
+
+        // Skip template headers with parenthetical examples (e.g. "Full name ( e.g. John Leo Flores)")
+        if (preg_match('/\(\s*e\.g\./i', $fullName) || preg_match('/\(\s*e\.g\./i', $lrn)) {
+            return true;
+        }
+
+        // Secondary template row ("FULL NAME | LRN (12 DIGITS)")
+        if (in_array($nameLower, ['full name', 'learner name', 'student name', 'name'], true)
+            && (strpos($lrnLower, 'lrn') !== false || strpos($lrnLower, 'digit') !== false)) {
+            return true;
+        }
+
+        // Google Form Field Guide question-type values
+        if (in_array($lrnLower, ['short answer', 'paragraph', 'multiple choice', 'checkboxes', 'dropdown', 'recommended question type'], true)) {
+            return true;
+        }
+
+        // Formula error tokens or dashboard/overview/guide rows
+        foreach ($row as $cell) {
+            $cellTrim = trim((string)$cell);
+            if (in_array(strtoupper($cellTrim), ['#REF!', '#NAME?', '#VALUE!', '#N/A', '#DIV/0!', '#ERROR!'], true)) {
+                return true;
+            }
+        }
+
+        $firstCell = '';
+        foreach ($row as $cell) {
+            $t = trim((string)$cell);
+            if ($t !== '') {
+                $firstCell = $t;
+                break;
+            }
+        }
+        $firstLower = strtolower($firstCell);
+
+        $bannerPrefixes = [
+            'tagoloan senior high school',
+            'work immersion',
+            'official student information collected',
+            'live summary of',
+            'total submissions',
+            'total students',
+            'unique lrn',
+            'missing details',
+            'data quality',
+            'duplicate lrn entries',
+            'entries with ',
+            'records with ',
+            'google form field guide',
+            'form question',
+            'connect your form',
+            'tip:',
+            'note:',
+            'full name (e.g.',
+            'lrn (e.g.',
+            'contact email (johnleof',
+        ];
+        foreach ($bannerPrefixes as $prefix) {
+            if (strpos($firstLower, $prefix) === 0 || ($nameLower !== '' && strpos($nameLower, $prefix) === 0)) {
+                return true;
+            }
+        }
+
+        if (preg_match('/^\d+\.\s+(?:in\s+google\s+forms|in\s+the\s+response|to\s+populate|do\s+not\s+rename)\b/i', $firstCell)) {
+            return true;
+        }
+
+        return false;
+    }
+}

@@ -1,0 +1,262 @@
+<?php
+
+require_once __DIR__ . '/config/database.php';
+require_once __DIR__ . '/helpers.php';
+
+setCorsHeaders();
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit;
+}
+
+const VALID_MOA_STATUSES = ['active', 'expired', 'pending'];
+
+try {
+    $pdo = getConnection();
+
+    try { $pdo->exec("ALTER TABLE partners ADD COLUMN industry_type VARCHAR(100) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE partners ADD COLUMN company_logo VARCHAR(500) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE partners ADD COLUMN industry_sector VARCHAR(150) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE partners ADD COLUMN contact_position VARCHAR(150) NULL"); } catch (Throwable $e) {}
+
+    $method = $_SERVER['REQUEST_METHOD'];
+
+    if ($method === 'GET') {
+        $sessionUser = requireAuth(['admin', 'teacher', 'supervisor', 'student', 'monitor', 'coordinator', 'adviser']);
+
+        $companyForSupervisors = trim($_GET['company'] ?? ($_GET['company_name'] ?? ''));
+        if (isset($_GET['supervisors']) || (isset($_GET['action']) && $_GET['action'] === 'supervisors')) {
+            $supSql = "SELECT id, full_name, username, email, contact_number, company_assignment, status FROM users WHERE role = 'supervisor'";
+            $supParams = [];
+            if ($companyForSupervisors !== '') {
+                $supSql .= " AND (LOWER(TRIM(company_assignment)) = LOWER(TRIM(?)) OR company_assignment LIKE ?)";
+                $supParams[] = $companyForSupervisors;
+                $supParams[] = '%' . $companyForSupervisors . '%';
+            }
+            $supSql .= " ORDER BY full_name ASC";
+            $supStmt = $pdo->prepare($supSql);
+            $supStmt->execute($supParams);
+            $supRows = $supStmt->fetchAll(PDO::FETCH_ASSOC);
+            jsonSuccess($supRows);
+        }
+        if (isset($_GET['id'])) {
+            $stmt = $pdo->prepare('
+                SELECT p.*, 
+                       COUNT(sp.id) as slots_taken,
+                       GREATEST(0, p.slots_available - COUNT(sp.id)) as slots_remaining
+                FROM partners p
+                LEFT JOIN student_profiles sp ON (sp.partner_id = p.id OR LOWER(TRIM(sp.company_assignment)) = LOWER(TRIM(p.company_name))) AND sp.status = "active"
+                WHERE p.id = ?
+                GROUP BY p.id
+            ');
+            $stmt->execute([(int) $_GET['id']]);
+            $row = $stmt->fetch();
+            if (!$row) {
+                jsonError('Partner not found.', 404);
+            }
+
+            $actor = actorFromRequest([]);
+            logAudit($pdo, $sessionUser['username'], $sessionUser['id'] ?? null, 'Manage Partner - ' . $row['company_name'], 'partner', (int) $row['id']);
+
+            jsonSuccess(mapPartnerRow($row));
+        }
+
+        $includeInactive = isset($_GET['include_inactive']) && ($_GET['include_inactive'] === '1' || $_GET['include_inactive'] === 'true');
+        $query = '
+            SELECT p.*, 
+                   COUNT(sp.id) as slots_taken,
+                   GREATEST(0, p.slots_available - COUNT(sp.id)) as slots_remaining
+            FROM partners p
+            LEFT JOIN student_profiles sp ON (sp.partner_id = p.id OR LOWER(TRIM(sp.company_assignment)) = LOWER(TRIM(p.company_name))) AND sp.status = "active"
+        ';
+        if (!$includeInactive) {
+            $query .= ' WHERE p.is_active = 1';
+        }
+        $query .= ' GROUP BY p.id ORDER BY p.company_name ASC';
+        $stmt = $pdo->query($query);
+        $rows = array_map('mapPartnerRow', $stmt->fetchAll());
+        jsonSuccess($rows);
+    }
+
+    if ($method === 'POST') {
+        $sessionUser = requireAuth(['admin', 'teacher', 'monitor']);
+        $input = getJsonInput();
+        $actor = actorFromRequest($input);
+
+        $companyName = formatFormalTitleCase($input['companyName'] ?? '');
+        $industrySector = formatFormalTitleCase($input['industrySector'] ?? '');
+        $address = formatFormalTitleCase($input['address'] ?? '');
+        $contactPerson = formatFormalTitleCase($input['contactPerson'] ?? '');
+        $contactPosition = formatFormalTitleCase($input['contactPosition'] ?? ($input['position'] ?? ''));
+        $contactNumber = trim($input['contactNumber'] ?? ($input['phone'] ?? ''));
+        $email = trim($input['email'] ?? '');
+        $slots = (int) ($input['slotsAvailable'] ?? ($input['slots'] ?? 0));
+        $moaStatus = strtolower(trim($input['moaStatus'] ?? 'active'));
+        $dateSigned = $input['dateSigned'] ?? null;
+        $expirationDate = $input['expirationDate'] ?? null;
+
+        if ($companyName === '' || $address === '') {
+            jsonError('Company name and address are required.', 400, ['field' => $companyName === '' ? 'companyName' : 'address']);
+        }
+        if ($contactPerson !== '' && preg_match('/[0-9]/', $contactPerson)) {
+            jsonError('Contact person name cannot contain numbers. Letters only.', 422, ['field' => 'contactPerson']);
+        }
+        if ($contactNumber !== '' && preg_match('/[a-zA-Z]/', $contactNumber)) {
+            jsonError('Contact number cannot contain letters. Numbers only.', 422, ['field' => 'contactNumber']);
+        }
+        if (!in_array($moaStatus, VALID_MOA_STATUSES, true)) {
+            $moaStatus = 'active';
+        }
+
+        // Strict duplicate-prevention check: Company Name (case-insensitive and trimmed)
+        $dupStmt = $pdo->prepare('SELECT id, company_name FROM partners WHERE LOWER(TRIM(company_name)) = LOWER(TRIM(?)) LIMIT 1');
+        $dupStmt->execute([$companyName]);
+        $existingPartner = $dupStmt->fetch(PDO::FETCH_ASSOC);
+        if ($existingPartner) {
+            jsonError("The partner company \"{$existingPartner['company_name']}\" already exists.", 409, ['field' => 'companyName']);
+        }
+
+        $stmt = $pdo->prepare(
+            'INSERT INTO partners (company_name, industry_sector, address, contact_person, contact_position, contact_number, email, slots_available, moa_status, date_signed, expiration_date, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
+        );
+        $stmt->execute([
+            $companyName,
+            $industrySector !== '' ? $industrySector : null,
+            $address,
+            $contactPerson !== '' ? $contactPerson : null,
+            $contactPosition !== '' ? $contactPosition : null,
+            $contactNumber !== '' ? $contactNumber : null,
+            $email !== '' ? $email : null,
+            max(0, $slots),
+            $moaStatus,
+            $dateSigned ?: null,
+            $expirationDate ?: null,
+        ]);
+
+        $id = (int) $pdo->lastInsertId();
+        logAudit($pdo, $actor['username'], $actor['userId'], 'Create Partner - ' . $companyName, 'partner', $id);
+
+        $stmt = $pdo->prepare('SELECT * FROM partners WHERE id = ?');
+        $stmt->execute([$id]);
+        jsonSuccess(mapPartnerRow($stmt->fetch()));
+    }
+
+    if ($method === 'PATCH' || $method === 'PUT') {
+        $sessionUser = requireAuth(['admin', 'teacher', 'monitor']);
+        $id = isset($_GET['id']) ? (int) $_GET['id'] : 0;
+        if ($id <= 0) {
+            jsonError('Invalid partner ID.');
+        }
+
+        $input = getJsonInput();
+        $actor = actorFromRequest($input);
+
+        $stmt = $pdo->prepare('SELECT * FROM partners WHERE id = ?');
+        $stmt->execute([$id]);
+        $existing = $stmt->fetch();
+        if (!$existing) {
+            jsonError('Partner not found.', 404);
+        }
+
+        $companyName = formatFormalTitleCase($input['companyName'] ?? $existing['company_name']);
+        $industrySector = formatFormalTitleCase($input['industrySector'] ?? ($existing['industry_sector'] ?? ''));
+        $address = formatFormalTitleCase($input['address'] ?? $existing['address']);
+        $contactPerson = formatFormalTitleCase($input['contactPerson'] ?? ($existing['contact_person'] ?? ''));
+        $contactPosition = formatFormalTitleCase($input['contactPosition'] ?? ($input['position'] ?? ($existing['contact_position'] ?? '')));
+        $contactNumber = trim($input['contactNumber'] ?? ($input['phone'] ?? ($existing['contact_number'] ?? '')));
+        $email = trim($input['email'] ?? ($existing['email'] ?? ''));
+        $slots = (int) ($input['slotsAvailable'] ?? ($input['slots'] ?? $existing['slots_available']));
+        $moaStatus = strtolower(trim($input['moaStatus'] ?? $existing['moa_status']));
+        $dateSigned = $input['dateSigned'] ?? $existing['date_signed'];
+        $expirationDate = $input['expirationDate'] ?? $existing['expiration_date'];
+        $isActive = array_key_exists('isActive', $input) ? (int) (bool) $input['isActive'] : (int) $existing['is_active'];
+
+        if ($companyName === '') {
+            jsonError('Company name is required.', 400, ['field' => 'companyName']);
+        }
+        if ($contactPerson !== '' && preg_match('/[0-9]/', $contactPerson)) {
+            jsonError('Contact person name cannot contain numbers. Letters only.', 422, ['field' => 'contactPerson']);
+        }
+        if ($contactNumber !== '' && preg_match('/[a-zA-Z]/', $contactNumber)) {
+            jsonError('Contact number cannot contain letters. Numbers only.', 422, ['field' => 'contactNumber']);
+        }
+        if (!in_array($moaStatus, VALID_MOA_STATUSES, true)) {
+            $moaStatus = 'active';
+        }
+
+        // Strict duplicate-prevention check: Company Name (case-insensitive, trimmed, excluding this partner)
+        $dupStmt = $pdo->prepare('SELECT id, company_name FROM partners WHERE LOWER(TRIM(company_name)) = LOWER(TRIM(?)) AND id != ? LIMIT 1');
+        $dupStmt->execute([$companyName, $id]);
+        $existingPartner = $dupStmt->fetch(PDO::FETCH_ASSOC);
+        if ($existingPartner) {
+            jsonError("The partner company \"{$existingPartner['company_name']}\" already exists.", 409, ['field' => 'companyName']);
+        }
+
+        $update = $pdo->prepare(
+            'UPDATE partners SET company_name = ?, industry_sector = ?, address = ?, contact_person = ?, contact_position = ?, contact_number = ?, email = ?,
+             slots_available = ?, moa_status = ?, date_signed = ?, expiration_date = ?, is_active = ? WHERE id = ?'
+        );
+        $update->execute([
+            $companyName,
+            $industrySector !== '' ? $industrySector : null,
+            $address,
+            $contactPerson !== '' ? $contactPerson : null,
+            $contactPosition !== '' ? $contactPosition : null,
+            $contactNumber !== '' ? $contactNumber : null,
+            $email !== '' ? $email : null,
+            max(0, $slots),
+            $moaStatus,
+            $dateSigned ?: null,
+            $expirationDate ?: null,
+            $isActive,
+            $id,
+        ]);
+
+        $actionLabel = $isActive ? 'Edit Partner - ' : 'Deactivate Partner - ';
+        logAudit($pdo, $sessionUser['username'], $sessionUser['id'] ?? null, $actionLabel . $companyName, 'partner', $id);
+
+        $stmt = $pdo->prepare('SELECT * FROM partners WHERE id = ?');
+        $stmt->execute([$id]);
+        jsonSuccess(mapPartnerRow($stmt->fetch()));
+    }
+
+    if ($method === 'DELETE') {
+        $sessionUser = requireAuth(['admin']);
+        $id = isset($_GET['id']) ? (int) $_GET['id'] : 0;
+        if ($id <= 0) {
+            jsonError('Invalid partner ID.');
+        }
+
+        $input = getJsonInput();
+        $actor = actorFromRequest(array_merge($input, $_GET));
+
+        $stmt = $pdo->prepare('SELECT * FROM partners WHERE id = ?');
+        $stmt->execute([$id]);
+        $existing = $stmt->fetch();
+        if (!$existing) {
+            jsonError('Partner company not found.', 404);
+        }
+
+        try {
+            $delete = $pdo->prepare('DELETE FROM partners WHERE id = ?');
+            $delete->execute([$id]);
+        } catch (PDOException $e) {
+            $soft = $pdo->prepare('UPDATE partners SET is_active = 0 WHERE id = ?');
+            $soft->execute([$id]);
+        }
+        logAudit($pdo, $sessionUser['username'], $sessionUser['id'] ?? null, 'Delete Partner - ' . $existing['company_name'], 'partner', $id);
+
+        jsonSuccess(['deleted' => true]);
+    }
+
+    jsonError('Method not allowed.', 405);
+} catch (PDOException $e) {
+    if (str_contains($e->getMessage(), 'Unknown database') || str_contains($e->getMessage(), "doesn't exist")) {
+        jsonError('Database not set up. Open api/setup.php in your browser first.', 503);
+    }
+    handleDatabaseException($e, 'Partner operation failed');
+} catch (Throwable $e) {
+    jsonError($e->getMessage(), 500);
+}

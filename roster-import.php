@@ -1,0 +1,358 @@
+<?php
+
+require_once __DIR__ . '/config/database.php';
+require_once __DIR__ . '/helpers.php';
+require_once __DIR__ . '/lib/SimpleXlsxReader.php';
+require_once __DIR__ . '/lib/RosterImportParser.php';
+
+setCorsHeaders();
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit;
+}
+
+try {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        jsonError('Method not allowed. Only POST is supported.', 405);
+    }
+
+    $pdo = getConnection();
+    $sessionUser = requireAuth(['teacher', 'admin']);
+    $teacherId = (int)($sessionUser['id'] ?? 0);
+    $teacherUsername = $sessionUser['username'] ?? '';
+    $userRole = strtolower($sessionUser['role'] ?? '');
+
+    $reqTeacherId = isset($_POST['teacher_id']) ? (int)$_POST['teacher_id'] : (isset($_POST['teacherId']) ? (int)$_POST['teacherId'] : 0);
+    $reqTeacherUser = trim($_POST['teacher_username'] ?? $_POST['teacherUsername'] ?? $_POST['actorUsername'] ?? '');
+    $allowedTargetTeacherRoles = ['teacher', 'adviser', 'monitor', 'coordinator', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor', 'admin'];
+
+    // Allow admin OR multi-tab teacher session (when another teacher/monitor/supervisor owns PHPSESSID) to resolve verified target teacher
+    if ($reqTeacherId > 0 || $reqTeacherUser !== '') {
+        $u = lookupUserByUsernameOrId($pdo, $reqTeacherUser, $reqTeacherId);
+        if ($u && ($userRole === 'admin' || in_array(strtolower(trim($u['role'] ?? '')), $allowedTargetTeacherRoles, true))) {
+            $teacherId = (int)$u['id'];
+            $teacherUsername = $u['username'];
+        }
+    }
+
+    $teacherName = trim($_POST['teacher_name'] ?? $_POST['teacherName'] ?? '');
+    $teacherSection = '';
+    $teacherTrack = '';
+    if ($teacherId > 0) {
+        $tStmt = $pdo->prepare('SELECT full_name, section_assignment, track FROM users WHERE id = ?');
+        $tStmt->execute([$teacherId]);
+        $tRow = $tStmt->fetch(PDO::FETCH_ASSOC);
+        if ($tRow) {
+            if (empty($teacherName) && !empty($tRow['full_name'])) {
+                $teacherName = $tRow['full_name'];
+            }
+            if (!empty($tRow['section_assignment'])) {
+                $teacherSection = trim($tRow['section_assignment']);
+            }
+            if (!empty($tRow['track'])) {
+                $teacherTrack = trim($tRow['track']);
+            }
+        }
+    }
+    if ($teacherSection !== '') {
+        $arStmt = $pdo->prepare('SELECT strand_code FROM academic_records WHERE section_name = ? LIMIT 1');
+        $arStmt->execute([$teacherSection]);
+        $arTrack = $arStmt->fetchColumn();
+        if (!empty($arTrack)) {
+            $teacherTrack = $arTrack;
+        }
+    }
+    if ($teacherTrack === '' && $teacherName !== '') {
+        $arStmt2 = $pdo->prepare('SELECT strand_code, section_name FROM academic_records WHERE teacher_name = ? LIMIT 1');
+        $arStmt2->execute([$teacherName]);
+        $arRow = $arStmt2->fetch(PDO::FETCH_ASSOC);
+        if ($arRow) {
+            if ($teacherTrack === '' && !empty($arRow['strand_code'])) {
+                $teacherTrack = $arRow['strand_code'];
+            }
+            if ($teacherSection === '' && !empty($arRow['section_name'])) {
+                $teacherSection = $arRow['section_name'];
+            }
+        }
+    }
+    if (empty($teacherName)) {
+        $teacherName = '';
+    }
+
+    $fileKey = null;
+    foreach (['file', 'roster', 'excel', 'rosterFile'] as $k) {
+        if (isset($_FILES[$k]) && is_array($_FILES[$k]) && $_FILES[$k]['error'] === UPLOAD_ERR_OK) {
+            $fileKey = $k;
+            break;
+        }
+    }
+
+    if (!$fileKey) {
+        $err = $_FILES['file']['error'] ?? 'No file provided';
+        jsonError('Please select a valid .xlsx or .csv Excel roster file to upload. (Error: ' . $err . ')', 400);
+    }
+
+    $uploadedFile = $_FILES[$fileKey];
+    $tmpPath = $uploadedFile['tmp_name'];
+    $origName = $uploadedFile['name'] ?? 'roster.xlsx';
+
+    if (!file_exists($tmpPath) || filesize($tmpPath) === 0) {
+        jsonError('Uploaded file is empty or could not be read.', 400);
+    }
+
+    $parsedRoster = RosterImportParser::parseFile($tmpPath);
+    $parsedRows = $parsedRoster['rows'] ?? [];
+    $selectedSheetName = $parsedRoster['sheetName'] ?? '';
+    if (empty($parsedRows)) {
+        jsonError('No readable student rows found in the uploaded file. Please ensure the sheet has headers (Submission Timestamp, Full Name, Learner Reference Number (LRN), Contact Email or Full Name, LRN, Gmail) and data rows.', 400);
+    }
+
+    $addedCount = 0;
+    $updatedCount = 0;
+    $skippedRows = [];
+
+    $checkStmt = $pdo->prepare('SELECT id FROM student_roster_imports WHERE teacher_id = ? AND lrn = ?');
+    $updateStmt = $pdo->prepare('UPDATE student_roster_imports SET full_name = ?, email = COALESCE(NULLIF(?, ""), NULLIF(email, "")), contact_number = COALESCE(NULLIF(?, ""), contact_number), track = COALESCE(NULLIF(?, ""), track), section = COALESCE(NULLIF(?, ""), section), is_claimed = 1 WHERE id = ?');
+    $insertStmt = $pdo->prepare('
+        INSERT INTO student_roster_imports (teacher_id, teacher_username, full_name, lrn, email, contact_number, track, section, is_claimed)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+    ');
+
+    $spCheckStmt = $pdo->prepare('SELECT id, teacher_id FROM student_profiles WHERE lrn = ?');
+    $spUpsertStmt = $pdo->prepare('
+        INSERT INTO student_profiles (
+            full_name, lrn, email, contact_number, track, section, school_year, company_assignment, status,
+            teacher_id, teacher_username, teacher_name
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, "2026-2027", ?, "active",
+            ?, ?, ?
+        )
+        ON DUPLICATE KEY UPDATE
+            full_name = VALUES(full_name),
+            email = COALESCE(NULLIF(VALUES(email), ""), NULLIF(email, "")),
+            contact_number = COALESCE(VALUES(contact_number), contact_number),
+            track = COALESCE(VALUES(track), track),
+            section = COALESCE(VALUES(section), section),
+            company_assignment = COALESCE(VALUES(company_assignment), company_assignment),
+            teacher_id = VALUES(teacher_id),
+            teacher_username = VALUES(teacher_username),
+            teacher_name = VALUES(teacher_name)
+    ');
+
+    $isPreview = !empty($_GET['preview']) || !empty($_POST['preview']);
+    $emailConflictStmt = $pdo->prepare('SELECT lrn, full_name FROM student_profiles WHERE email = ? AND lrn != ? LIMIT 1');
+
+    $previewRows = [];
+    $importedRows = [];
+
+    foreach ($parsedRows as $entry) {
+        $rowNum = (int)($entry['rowNum'] ?? 0);
+        $fullName = formatFormalTitleCase((string)($entry['fullName'] ?? ''));
+        $lrn = trim((string)($entry['lrn'] ?? ''));
+        $email = strtolower(trim((string)($entry['email'] ?? '')));
+        $contactNumber = trim((string)($entry['contactNumber'] ?? ''));
+        $track = !empty($entry['track']) ? trim((string)$entry['track']) : ($teacherTrack !== '' ? $teacherTrack : 'TVL-ICT');
+        $section = !empty($entry['section']) ? formatFormalTitleCase((string)$entry['section']) : ($teacherSection !== '' ? formatFormalTitleCase($teacherSection) : 'A');
+        $company = !empty($entry['company']) ? formatFormalTitleCase((string)$entry['company']) : null;
+
+        if ($fullName === '' || $lrn === '') {
+            $reason = 'Missing ' . ($fullName === '' ? 'Full Name' : 'LRN');
+            $skippedRows[] = [
+                'row' => $rowNum,
+                'name' => $fullName,
+                'lrn' => $lrn,
+                'email' => $email,
+                'contact' => $contactNumber,
+                'status' => 'invalid',
+                'reason' => $reason
+            ];
+            $previewRows[] = [
+                'row' => $rowNum,
+                'name' => $fullName,
+                'lrn' => $lrn,
+                'email' => $email,
+                'contact' => $contactNumber,
+                'track' => $track,
+                'section' => $section,
+                'status' => 'invalid',
+                'reason' => $reason
+            ];
+            continue;
+        }
+
+        if ($email !== '') {
+            $emailConflictStmt->execute([$email, $lrn]);
+            $conflictRow = $emailConflictStmt->fetch(PDO::FETCH_ASSOC);
+            if ($conflictRow) {
+                $reason = 'Email already registered to another student (' . $conflictRow['full_name'] . ')';
+                $skippedRows[] = [
+                    'row' => $rowNum,
+                    'name' => $fullName,
+                    'lrn' => $lrn,
+                    'email' => $email,
+                    'contact' => $contactNumber,
+                    'status' => 'duplicate_email',
+                    'reason' => $reason
+                ];
+                $previewRows[] = [
+                    'row' => $rowNum,
+                    'name' => $fullName,
+                    'lrn' => $lrn,
+                    'email' => $email,
+                    'contact' => $contactNumber,
+                    'track' => $track,
+                    'section' => $section,
+                    'status' => 'duplicate_email',
+                    'reason' => $reason
+                ];
+                continue;
+            }
+        }
+
+        $spCheckStmt->execute([$lrn]);
+        $spExisting = $spCheckStmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($isPreview) {
+            if ($spExisting) {
+                $updatedCount++;
+                $rowStatus = 'update';
+                $rowReason = 'Existing LRN (will update profile)';
+            } else {
+                $addedCount++;
+                $rowStatus = 'new';
+                $rowReason = 'Valid new student';
+            }
+            $previewRows[] = [
+                'row' => $rowNum,
+                'name' => $fullName,
+                'lrn' => $lrn,
+                'email' => $email,
+                'contact' => $contactNumber,
+                'track' => $track,
+                'section' => $section,
+                'status' => $rowStatus,
+                'reason' => $rowReason
+            ];
+            continue;
+        }
+
+        $spUpsertStmt->execute([
+            $fullName,
+            $lrn,
+            $email !== '' ? $email : null,
+            $contactNumber !== '' ? $contactNumber : null,
+            $track,
+            $section,
+            $company,
+            $teacherId,
+            $teacherUsername,
+            $teacherName
+        ]);
+
+        if ($spExisting) {
+            $updatedCount++;
+        } else {
+            $addedCount++;
+        }
+
+        $checkStmt->execute([$teacherId, $lrn]);
+        $existing = $checkStmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($existing) {
+            $updateStmt->execute([
+                $fullName,
+                $email !== '' ? $email : null,
+                $contactNumber !== '' ? $contactNumber : null,
+                $track,
+                $section,
+                (int)$existing['id']
+            ]);
+        } else {
+            $insertStmt->execute([
+                $teacherId,
+                $teacherUsername,
+                $fullName,
+                $lrn,
+                $email !== '' ? $email : null,
+                $contactNumber !== '' ? $contactNumber : null,
+                $track,
+                $section
+            ]);
+        }
+
+        $importedRows[] = [
+            'name' => $fullName,
+            'fullName' => $fullName,
+            'lrn' => $lrn,
+            'email' => $email,
+            'contact' => $contactNumber,
+            'contactNumber' => $contactNumber,
+            'track' => $track,
+            'section' => $section
+        ];
+    }
+
+    if ($isPreview) {
+        $totalProcessed = $addedCount + $updatedCount + count($skippedRows);
+        jsonSuccess([
+            'preview' => true,
+            'sheetName' => $selectedSheetName,
+            'totalProcessed' => $totalProcessed,
+            'newCount' => $addedCount,
+            'updateCount' => $updatedCount,
+            'invalidCount' => count($skippedRows),
+            'rows' => $previewRows,
+            'message' => "Preview generated: {$addedCount} new, {$updatedCount} to update, " . count($skippedRows) . " invalid/conflicts."
+        ]);
+    }
+
+    // Student profiles are imported to advisory roster without user accounts by default (user_id = NULL).
+    // Accounts are created when teacher or admin explicitly adds an account with a PIN.
+
+    $totalProcessed = $addedCount + $updatedCount + count($skippedRows);
+    $summary = "{$addedCount} added, {$updatedCount} updated, " . count($skippedRows) . " skipped";
+
+    $rosterDir = __DIR__ . '/uploads/rosters';
+    if (!is_dir($rosterDir)) {
+        @mkdir($rosterDir, 0755, true);
+    }
+    $safeTeacher = preg_replace('/[^a-zA-Z0-9_-]/', '_', $teacherUsername ?: "teacher_{$teacherId}");
+    $ext = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
+    if (!in_array($ext, ['xlsx', 'xls', 'csv'])) $ext = 'xlsx';
+    $savedFileName = "roster_{$teacherId}_{$safeTeacher}.{$ext}";
+    $savedFilePath = $rosterDir . '/' . $savedFileName;
+    @copy($tmpPath, $savedFilePath);
+
+    $fileMeta = [
+        'fileName' => $origName,
+        'savedName' => $savedFileName,
+        'fileUrl' => 'uploads/rosters/' . $savedFileName,
+        'fileSize' => file_exists($savedFilePath) ? filesize($savedFilePath) : filesize($tmpPath),
+        'uploadedAt' => date('Y-m-d H:i:s'),
+        'totalProcessed' => $totalProcessed,
+        'added' => $addedCount,
+        'updated' => $updatedCount
+    ];
+    @file_put_contents($rosterDir . "/roster_meta_{$teacherId}.json", json_encode($fileMeta));
+
+    logAudit($pdo, $teacherUsername, $teacherId, 'Imported Student Roster Excel', 'roster_import', null, 'success', "Imported {$addedCount} new, updated {$updatedCount}, skipped " . count($skippedRows) . " from {$origName}");
+
+    jsonSuccess([
+        'sheetName' => $selectedSheetName,
+        'totalProcessed' => $totalProcessed,
+        'added' => $addedCount,
+        'updated' => $updatedCount,
+        'skipped' => count($skippedRows),
+        'skippedRows' => $skippedRows,
+        'importedRows' => $importedRows,
+        'summary' => $summary,
+        'fileMeta' => $fileMeta,
+        'message' => "Roster import complete: {$summary}."
+    ]);
+
+} catch (PDOException $e) {
+    jsonError('Database error during roster import: ' . $e->getMessage(), 500);
+} catch (Throwable $e) {
+    jsonError('Error importing roster: ' . $e->getMessage(), 500);
+}

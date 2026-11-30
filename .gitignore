@@ -1,0 +1,12 @@
+# Protect local secrets and uploaded runtime files when pushing `api/` as its own GitHub repository
+config/.env.php
+config/mail.json
+uploads/*
+!uploads/.htaccess
+!uploads/.gitkeep
+storage/supervisor_ids/*
+!storage/supervisor_ids/.htaccess
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

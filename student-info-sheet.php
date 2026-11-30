@@ -1,0 +1,398 @@
+<?php
+
+require_once __DIR__ . '/config/database.php';
+require_once __DIR__ . '/helpers.php';
+
+setCorsHeaders('GET, POST, OPTIONS');
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit;
+}
+
+try {
+    $pdo = getConnection();
+
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS `student_information_sheets` (
+          `id` int(11) NOT NULL AUTO_INCREMENT,
+          `student_id` int(11) NOT NULL,
+          `name` varchar(255) DEFAULT NULL,
+          `date_of_birth` varchar(50) DEFAULT NULL,
+          `place_of_birth` varchar(255) DEFAULT NULL,
+          `father_name` varchar(255) DEFAULT NULL,
+          `mother_name` varchar(255) DEFAULT NULL,
+          `guardian_name` varchar(255) DEFAULT NULL,
+          `permanent_address` text DEFAULT NULL,
+          `email_address` varchar(255) DEFAULT NULL,
+          `cellphone_number` varchar(50) DEFAULT NULL,
+          `religion` varchar(100) DEFAULT NULL,
+          `allergies` varchar(255) DEFAULT NULL,
+          `hobbies` varchar(255) DEFAULT NULL,
+          `extracurricular_activities` text DEFAULT NULL,
+          `self_description_word` varchar(255) DEFAULT NULL,
+          `memorable_subject` text DEFAULT NULL,
+          `career_path` text DEFAULT NULL,
+          `life_philosophy` text DEFAULT NULL,
+          `abroad_plans` text DEFAULT NULL,
+          `dreams_ambitions` text DEFAULT NULL,
+          `ambition_plan` text DEFAULT NULL,
+          `immersion_expectations` text DEFAULT NULL,
+          `submitted_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (`id`),
+          UNIQUE KEY `uk_student` (`student_id`),
+          CONSTRAINT `fk_info_sheet_student` FOREIGN KEY (`student_id`)
+            REFERENCES `student_profiles` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    ");
+
+    $method = $_SERVER['REQUEST_METHOD'];
+    $sessionUser = getCurrentUserSession();
+    $input = getJsonInput();
+    $actor = actorFromRequest($input);
+
+    $effectiveRole = strtolower($sessionUser['role'] ?? $actor['role'] ?? '');
+    $effectiveUsername = trim($sessionUser['username'] ?? $actor['username'] ?? '');
+    $effectiveUserId = (int)($sessionUser['id'] ?? $actor['userId'] ?? 0);
+
+    $resolveProfileId = function() use ($pdo, $sessionUser, $effectiveRole, $effectiveUsername, $effectiveUserId, $input): ?int {
+        $rawStudent = $_GET['studentId'] ?? ($_GET['student_id'] ?? ($_GET['username'] ?? ($_GET['studentUsername'] ?? ($_GET['name'] ?? ($_GET['student_name'] ?? ($input['studentId'] ?? ($input['student_id'] ?? ($input['username'] ?? ''))))))));
+        $rawStudent = trim((string)$rawStudent);
+
+        if ($rawStudent !== '') {
+            $cleanNumeric = preg_replace('/^(st|s)-/i', '', $rawStudent);
+            if (ctype_digit($cleanNumeric) && (int)$cleanNumeric > 0) {
+                $chk = $pdo->prepare('SELECT id FROM student_profiles WHERE id = ? OR user_id = ? LIMIT 1');
+                $chk->execute([(int)$cleanNumeric, (int)$cleanNumeric]);
+                $found = $chk->fetch(PDO::FETCH_ASSOC);
+                if ($found) return (int)$found['id'];
+            }
+
+            // Look up by username, email, full_name, or lrn
+            $chkStr = $pdo->prepare('
+                SELECT sp.id FROM student_profiles sp
+                LEFT JOIN users u ON u.id = sp.user_id
+                WHERE u.username = ? OR sp.email = ? OR sp.full_name = ? OR sp.lrn = ?
+                LIMIT 1
+            ');
+            $chkStr->execute([$rawStudent, $rawStudent, $rawStudent, $rawStudent]);
+            $foundStr = $chkStr->fetch(PDO::FETCH_ASSOC);
+            if ($foundStr) return (int)$foundStr['id'];
+        }
+
+        $spRow = null;
+        if ($effectiveUserId > 0) {
+            $st = $pdo->prepare('SELECT id FROM student_profiles WHERE user_id = ? LIMIT 1');
+            $st->execute([$effectiveUserId]);
+            $spRow = $st->fetch(PDO::FETCH_ASSOC);
+        }
+
+        if (!$spRow && !empty($sessionUser['email'])) {
+            $st = $pdo->prepare('SELECT id, user_id FROM student_profiles WHERE email = ? LIMIT 1');
+            $st->execute([$sessionUser['email']]);
+            $spRow = $st->fetch(PDO::FETCH_ASSOC);
+            if ($spRow && $effectiveUserId > 0 && empty($spRow['user_id'])) {
+                $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$effectiveUserId, $spRow['id']]);
+            }
+        }
+
+        if (!$spRow && !empty($effectiveUsername)) {
+            $st = $pdo->prepare('
+                SELECT sp.id, sp.user_id FROM student_profiles sp
+                LEFT JOIN users u ON u.email = sp.email
+                WHERE u.username = ? OR sp.email LIKE ?
+                LIMIT 1
+            ');
+            $st->execute([$effectiveUsername, "{$effectiveUsername}%"]);
+            $spRow = $st->fetch(PDO::FETCH_ASSOC);
+            if ($spRow && $effectiveUserId > 0 && empty($spRow['user_id'])) {
+                $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$effectiveUserId, $spRow['id']]);
+            }
+        }
+
+        if (!$spRow && ($effectiveRole === 'student' || $reqStudentId <= 0)) {
+            $fullName = $sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? $effectiveUsername);
+            $email = $sessionUser['email'] ?? "{$effectiveUsername}@tshs.edu.ph";
+            $lrn = $sessionUser['lrn'] ?? ('123' . str_pad((string)$effectiveUserId, 9, '0', STR_PAD_LEFT));
+            
+            $track = $sessionUser['track'] ?? null;
+            $section = $sessionUser['section'] ?? null;
+            $schoolYear = $sessionUser['schoolYear'] ?? ($sessionUser['school_year'] ?? '2026-2027');
+            $company = $sessionUser['companyAssignment'] ?? ($sessionUser['company'] ?? null);
+            
+            $ins = $pdo->prepare('
+                INSERT INTO student_profiles (user_id, full_name, lrn, track, section, school_year, company_assignment, email, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, "active")
+            ');
+            $ins->execute([$effectiveUserId ?: null, $fullName, $lrn, $track, $section, $schoolYear, $company, $email]);
+            return (int)$pdo->lastInsertId();
+        }
+
+        return $spRow ? (int)$spRow['id'] : null;
+    };
+
+    if ($method === 'GET') {
+        $studentProfileId = $resolveProfileId();
+        if (!$studentProfileId) {
+            jsonSuccess([
+                'exists'    => false,
+                'sheet'     => null,
+                'studentId' => null
+            ]);
+        }
+
+        $stmt = $pdo->prepare('SELECT * FROM student_information_sheets WHERE student_id = ? LIMIT 1');
+        $stmt->execute([$studentProfileId]);
+        $sheet = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$sheet) {
+            jsonSuccess([
+                'exists'    => false,
+                'sheet'     => null,
+                'studentId' => $studentProfileId
+            ]);
+        }
+
+        // Ensure sheet name exactly matches the official registered student profile name
+        $spNameStmt = $pdo->prepare('SELECT full_name FROM student_profiles WHERE id = ? LIMIT 1');
+        $spNameStmt->execute([$studentProfileId]);
+        $registeredFullName = $spNameStmt->fetchColumn();
+        if (!empty($registeredFullName)) {
+            $sheet['name'] = $registeredFullName;
+        }
+
+        jsonSuccess([
+            'exists'    => true,
+            'sheet'     => $sheet,
+            'studentId' => $studentProfileId
+        ]);
+    }
+
+    if ($method === 'POST') {
+        $studentProfileId = $resolveProfileId();
+        if (!$studentProfileId) {
+            jsonError('Could not resolve student account to associate information sheet.', 400);
+        }
+
+        $name = formatFormalTitleCase($input['name'] ?? '');
+        $dateOfBirth = trim($input['date_of_birth'] ?? ($input['dateOfBirth'] ?? ''));
+        $age = !empty($input['age']) ? (int)$input['age'] : null;
+        $placeOfBirth = formatFormalTitleCase($input['place_of_birth'] ?? ($input['placeOfBirth'] ?? ''));
+        $sex = trim($input['sex'] ?? ($input['gender'] ?? ''));
+        $civilStatus = trim($input['civil_status'] ?? ($input['civilStatus'] ?? ''));
+        $fatherName = formatFormalTitleCase($input['father_name'] ?? ($input['fatherName'] ?? ''));
+        $motherName = formatFormalTitleCase($input['mother_name'] ?? ($input['motherName'] ?? ''));
+        $guardianName = formatFormalTitleCase($input['guardian_name'] ?? ($input['guardianName'] ?? ''));
+        $permanentAddress = formatFormalTitleCase($input['permanent_address'] ?? ($input['permanentAddress'] ?? ''));
+        $emailAddress = trim($input['email_address'] ?? ($input['emailAddress'] ?? ($input['email'] ?? '')));
+        $cellphoneNumber = trim($input['cellphone_number'] ?? ($input['cellphoneNumber'] ?? ($input['contact'] ?? '')));
+        $religion = formatFormalTitleCase($input['religion'] ?? '');
+        $allergies = trim($input['allergies'] ?? '');
+        $hobbies = trim($input['hobbies'] ?? '');
+        $extracurricularActivities = trim($input['extracurricular_activities'] ?? ($input['extracurricularActivities'] ?? ''));
+        $selfDescriptionWord = trim($input['self_description_word'] ?? ($input['selfDescriptionWord'] ?? ''));
+        $memorableSubject = trim($input['memorable_subject'] ?? ($input['memorableSubject'] ?? ''));
+        $careerPath = trim($input['career_path'] ?? ($input['careerPath'] ?? ''));
+        $lifePhilosophy = trim($input['life_philosophy'] ?? ($input['lifePhilosophy'] ?? ''));
+        $abroadPlans = trim($input['abroad_plans'] ?? ($input['abroadPlans'] ?? ''));
+        $dreamsAmbitions = trim($input['dreams_ambitions'] ?? ($input['dreamsAmbitions'] ?? ''));
+        $ambitionPlan = trim($input['ambition_plan'] ?? ($input['ambitionPlan'] ?? ''));
+        $immersionExpectations = trim($input['immersion_expectations'] ?? ($input['immersionExpectations'] ?? ''));
+
+        if ($name === '') {
+            jsonError('Student Name is required on the Information Sheet.');
+        }
+
+        if (preg_match('/[0-9]/', $name)) {
+            jsonError('Student Name cannot contain numbers. Letters only.', 422);
+        }
+
+        if ($fatherName !== '' && preg_match('/[0-9]/', $fatherName)) {
+            jsonError("Father's Name cannot contain numbers. Letters only.", 422);
+        }
+
+        if ($motherName !== '' && preg_match('/[0-9]/', $motherName)) {
+            jsonError("Mother's Name cannot contain numbers. Letters only.", 422);
+        }
+
+        if ($guardianName !== '' && preg_match('/[0-9]/', $guardianName)) {
+            jsonError("Guardian's Name cannot contain numbers. Letters only.", 422);
+        }
+
+        if ($cellphoneNumber !== '' && preg_match('/[a-zA-Z]/', $cellphoneNumber)) {
+            jsonError('Cellphone number cannot contain letters. Numbers only.', 422);
+        }
+
+        // Preserve official registered account name if established on student profile
+        $spNameStmt = $pdo->prepare('SELECT full_name FROM student_profiles WHERE id = ? LIMIT 1');
+        $spNameStmt->execute([$studentProfileId]);
+        $existingProfileName = trim((string)$spNameStmt->fetchColumn());
+        $sheetSaveName = !empty($existingProfileName) ? $existingProfileName : $name;
+
+        $upsert = $pdo->prepare('
+            INSERT INTO student_information_sheets (
+                student_id, name, date_of_birth, age, place_of_birth, sex, civil_status, father_name, mother_name,
+                guardian_name, permanent_address, email_address, cellphone_number, religion,
+                allergies, hobbies, extracurricular_activities, self_description_word,
+                memorable_subject, career_path, life_philosophy, abroad_plans,
+                dreams_ambitions, ambition_plan, immersion_expectations, submitted_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP
+            )
+            ON DUPLICATE KEY UPDATE
+                name = VALUES(name),
+                date_of_birth = VALUES(date_of_birth),
+                age = VALUES(age),
+                place_of_birth = VALUES(place_of_birth),
+                sex = VALUES(sex),
+                civil_status = VALUES(civil_status),
+                father_name = VALUES(father_name),
+                mother_name = VALUES(mother_name),
+                guardian_name = VALUES(guardian_name),
+                permanent_address = VALUES(permanent_address),
+                email_address = VALUES(email_address),
+                cellphone_number = VALUES(cellphone_number),
+                religion = VALUES(religion),
+                allergies = VALUES(allergies),
+                hobbies = VALUES(hobbies),
+                extracurricular_activities = VALUES(extracurricular_activities),
+                self_description_word = VALUES(self_description_word),
+                memorable_subject = VALUES(memorable_subject),
+                career_path = VALUES(career_path),
+                life_philosophy = VALUES(life_philosophy),
+                abroad_plans = VALUES(abroad_plans),
+                dreams_ambitions = VALUES(dreams_ambitions),
+                ambition_plan = VALUES(ambition_plan),
+                immersion_expectations = VALUES(immersion_expectations),
+                submitted_at = CURRENT_TIMESTAMP
+        ');
+
+        $upsert->execute([
+            $studentProfileId,
+            $sheetSaveName,
+            $dateOfBirth,
+            $age,
+            $placeOfBirth,
+            $sex,
+            $civilStatus,
+            $fatherName,
+            $motherName,
+            $guardianName,
+            $permanentAddress,
+            $emailAddress,
+            $cellphoneNumber,
+            $religion,
+            $allergies,
+            $hobbies,
+            $extracurricularActivities,
+            $selfDescriptionWord,
+            $memorableSubject,
+            $careerPath,
+            $lifePhilosophy,
+            $abroadPlans,
+            $dreamsAmbitions,
+            $ambitionPlan,
+            $immersionExpectations
+        ]);
+
+        try {
+            $syncStmt = $pdo->prepare('
+                UPDATE student_profiles SET
+                    full_name = IF(full_name IS NULL OR full_name = "", ?, full_name),
+                    dob = COALESCE(NULLIF(?, ""), dob),
+                    age = COALESCE(?, age),
+                    gender = COALESCE(NULLIF(?, ""), gender),
+                    civil_status = COALESCE(NULLIF(?, ""), civil_status),
+                    place_of_birth = COALESCE(NULLIF(?, ""), place_of_birth),
+                    address = COALESCE(NULLIF(?, ""), address),
+                    email = COALESCE(NULLIF(?, ""), email),
+                    contact_number = COALESCE(NULLIF(?, ""), contact_number),
+                    guardian = COALESCE(NULLIF(?, ""), guardian)
+                WHERE id = ?
+            ');
+            $syncStmt->execute([
+                $name,
+                $dateOfBirth,
+                $age,
+                $sex,
+                $civilStatus,
+                $placeOfBirth,
+                $permanentAddress,
+                $emailAddress,
+                $cellphoneNumber,
+                $guardianName,
+                $studentProfileId
+            ]);
+        } catch (Throwable $e) {}
+
+        logAudit($pdo, $effectiveUsername ?: 'student', $effectiveUserId ?: null, 'Submitted Student Information Sheet', 'student_information_sheet', $studentProfileId);
+
+        // Notify assigned teacher and host company supervisor
+        try {
+            $spQuery = $pdo->prepare('SELECT full_name, teacher_username, company_assignment FROM student_profiles WHERE id = ? LIMIT 1');
+            $spQuery->execute([$studentProfileId]);
+            $spInfo = $spQuery->fetch(PDO::FETCH_ASSOC);
+
+            $studentDisplayName = !empty($spInfo['full_name']) ? $spInfo['full_name'] : $sheetSaveName;
+            $tUser = trim($spInfo['teacher_username'] ?? '');
+            $comp = trim($spInfo['company_assignment'] ?? '');
+
+            if (!empty($tUser)) {
+                createNotification(
+                    $pdo,
+                    $tUser,
+                    'teacher',
+                    'student_info_sheet_submitted',
+                    'Student Information Sheet Submitted',
+                    "{$studentDisplayName} has submitted their complete Student Information Sheet.",
+                    $studentProfileId
+                );
+            } else {
+                // Notify any active teacher coordinator
+                $tList = $pdo->query("SELECT username FROM users WHERE role = 'teacher' AND status = 'active' LIMIT 3")->fetchAll(PDO::FETCH_COLUMN);
+                foreach ($tList as $fallbackTeacher) {
+                    createNotification($pdo, $fallbackTeacher, 'teacher', 'student_info_sheet_submitted', 'Student Information Sheet Submitted', "{$studentDisplayName} has submitted their complete Student Information Sheet.", $studentProfileId);
+                }
+            }
+
+            // Notify assigned industry supervisor
+            $supUsers = [];
+            if (!empty($comp)) {
+                $supStmt = $pdo->prepare("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' AND (company_assignment = ? OR company_assignment LIKE ?)");
+                $supStmt->execute([$comp, "%{$comp}%"]);
+                $supUsers = $supStmt->fetchAll(PDO::FETCH_COLUMN);
+            }
+            if (empty($supUsers)) {
+                $supList = $pdo->query("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' LIMIT 3")->fetchAll(PDO::FETCH_COLUMN);
+                $supUsers = $supList ?: [];
+            }
+            foreach ($supUsers as $supUser) {
+                createNotification(
+                    $pdo,
+                    $supUser,
+                    'supervisor',
+                    'student_info_sheet_submitted',
+                    'Trainee Information Sheet Available',
+                    "Trainee {$studentDisplayName}" . (!empty($comp) ? " ({$comp})" : "") . " has submitted their Student Information Sheet.",
+                    $studentProfileId
+                );
+            }
+        } catch (Throwable $e) {}
+
+        $stmt = $pdo->prepare('SELECT * FROM student_information_sheets WHERE student_id = ? LIMIT 1');
+        $stmt->execute([$studentProfileId]);
+        $sheet = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        jsonSuccess([
+            'exists'    => true,
+            'studentId' => $studentProfileId,
+            'sheet'     => $sheet,
+            'message'   => 'Student Information Sheet submitted successfully!'
+        ]);
+    }
+
+    jsonError('Unsupported HTTP method.', 405);
+
+} catch (Throwable $e) {
+    handleDatabaseException($e instanceof PDOException ? $e : new PDOException($e->getMessage(), (int)$e->getCode()), 'Failed processing Student Information Sheet.');
+}

@@ -1,0 +1,552 @@
+<?php
+
+require_once __DIR__ . '/config/database.php';
+require_once __DIR__ . '/helpers.php';
+
+setCorsHeaders();
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit;
+}
+
+try {
+    $pdo = getConnection();
+
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS academic_records (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            strand_code VARCHAR(20) NOT NULL,
+            strand_name VARCHAR(100) NOT NULL,
+            section_name VARCHAR(50) NOT NULL,
+            school_year VARCHAR(20) NOT NULL DEFAULT '2026-2027',
+            required_hours INT NOT NULL DEFAULT 80,
+            status ENUM('active', 'inactive') NOT NULL DEFAULT 'active',
+            teacher_name VARCHAR(255) NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_strand_sec_sy (strand_code, section_name, school_year),
+            INDEX idx_strand (strand_code),
+            INDEX idx_status (status)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    ");
+
+    try {
+        $pdo->exec("ALTER TABLE academic_records ADD COLUMN teacher_name VARCHAR(255) NULL");
+    } catch (Throwable $e) {}
+
+    // Deduplicate any redundant records and enforce unique index
+    try {
+        $pdo->exec("
+            DELETE a1 FROM academic_records a1
+            INNER JOIN academic_records a2 
+            ON LOWER(TRIM(a1.strand_code)) = LOWER(TRIM(a2.strand_code))
+               AND LOWER(TRIM(a1.section_name)) = LOWER(TRIM(a2.section_name))
+               AND LOWER(TRIM(a1.school_year)) = LOWER(TRIM(a2.school_year))
+               AND a1.id > a2.id
+        ");
+        $pdo->exec("ALTER TABLE academic_records ADD UNIQUE KEY uq_strand_sec_sy (strand_code, section_name, school_year)");
+    } catch (Throwable $e) {}
+
+    $method = $_SERVER['REQUEST_METHOD'];
+
+    if ($method === 'GET') {
+        $action = trim($_GET['action'] ?? '');
+
+        // 1. Return Section Students Roster (Modal & Advisory List)
+        if ($action === 'section_students') {
+            $secId = isset($_GET['id']) ? (int)$_GET['id'] : 0;
+            $strand = trim($_GET['strand'] ?? $_GET['strand_code'] ?? '');
+            $section = trim($_GET['section'] ?? $_GET['section_name'] ?? '');
+
+            $rec = null;
+            if ($secId > 0) {
+                $stmt = $pdo->prepare('SELECT * FROM academic_records WHERE id = ?');
+                $stmt->execute([$secId]);
+                $rec = $stmt->fetch(PDO::FETCH_ASSOC);
+            }
+            if (!$rec && ($section !== '' || $strand !== '')) {
+                $stmt = $pdo->prepare('SELECT * FROM academic_records WHERE (? = "" OR strand_code = ?) AND (? = "" OR section_name = ?) LIMIT 1');
+                $stmt->execute([$strand, $strand, $section, $section]);
+                $rec = $stmt->fetch(PDO::FETCH_ASSOC);
+            }
+
+            $reqHours = $rec ? (int)$rec['required_hours'] : 80;
+            $secName = $rec ? $rec['section_name'] : $section;
+            $strandCode = $rec ? $rec['strand_code'] : $strand;
+            $strandFullName = $rec ? $rec['strand_name'] : $strandCode;
+            $schoolYear = $rec ? $rec['school_year'] : '2026-2027';
+
+            // Find teacher adviser strictly from DB (must be an active teacher/adviser in users)
+            $rawTeacher = trim($rec['teacher_name'] ?? '');
+            $teacherName = '';
+            if ($rawTeacher !== '') {
+                $tCheck = $pdo->prepare("SELECT full_name FROM users WHERE role IN ('teacher', 'adviser') AND (LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(username)) = LOWER(TRIM(?))) AND status = 'active' LIMIT 1");
+                $tCheck->execute([$rawTeacher, $rawTeacher]);
+                $teacherName = $tCheck->fetchColumn() ?: '';
+            }
+            if (empty($teacherName) && $secName !== '') {
+                $tStmt = $pdo->prepare("SELECT full_name FROM users WHERE role IN ('teacher', 'adviser') AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND status = 'active' LIMIT 1");
+                $tStmt->execute([$secName]);
+                $teacherName = $tStmt->fetchColumn() ?: '';
+            }
+
+            // Query students strictly from database (active student accounts only)
+            $students = [];
+            if ($secName !== '') {
+                $spStmt = $pdo->prepare("
+                    SELECT sp.id, sp.user_id, sp.full_name, sp.lrn, sp.gender, sp.company_assignment,
+                           (SELECT COALESCE(SUM(hours_rendered), 0) FROM dtr_records WHERE (student_id = sp.user_id OR student_id = sp.id) AND status IN ('verified', 'approved')) as rendered_dtr
+                    FROM student_profiles sp
+                    INNER JOIN users u ON (u.id = sp.user_id OR (u.role = 'student' AND (
+                        (sp.email IS NOT NULL AND sp.email != '' AND LOWER(TRIM(sp.email)) = LOWER(TRIM(u.email)))
+                        OR LOWER(TRIM(sp.full_name)) = LOWER(TRIM(u.full_name))
+                        OR (sp.lrn IS NOT NULL AND sp.lrn != '' AND sp.lrn = u.username)
+                    )))
+                    WHERE u.role = 'student' AND u.status = 'active' AND sp.status = 'active'
+                      AND LOWER(TRIM(sp.section)) = LOWER(TRIM(?))
+                    GROUP BY sp.id
+                    ORDER BY sp.full_name ASC
+                ");
+                $spStmt->execute([$secName]);
+                $spRows = $spStmt->fetchAll(PDO::FETCH_ASSOC);
+                foreach ($spRows as $sp) {
+                    $rend = (int)($sp['rendered_dtr'] ?? 0);
+                    $comp = trim($sp['company_assignment'] ?? '');
+                    if ($comp === '' || strtolower($comp) === 'not assigned') {
+                        $comp = 'Not yet placed';
+                    }
+                    $sex = strtoupper(substr(trim($sp['gender'] ?? 'M'), 0, 1));
+                    if ($sex !== 'F') $sex = 'M';
+                    $status = $rend >= $reqHours ? 'Completed' : ($rend === 0 ? 'Pending' : 'Ongoing');
+                    $students[] = [
+                        'id' => (int)$sp['id'],
+                        'lrn' => $sp['lrn'] ?: (string)(136512300000 + (int)$sp['id']),
+                        'name' => $sp['full_name'],
+                        'sex' => $sex,
+                        'company' => $comp,
+                        'rendered' => $rend,
+                        'status' => $status
+                    ];
+                }
+            }
+
+            jsonSuccess([
+                'section' => [
+                    'id' => $secId,
+                    'strandCode' => $strandCode,
+                    'strandName' => $strandFullName,
+                    'sectionName' => $secName,
+                    'teacher' => $teacherName,
+                    'schoolYear' => $schoolYear,
+                    'hours' => $reqHours,
+                    'studentCount' => count($students)
+                ],
+                'students' => $students
+            ]);
+        }
+
+        $id = isset($_GET['id']) ? (int)$_GET['id'] : null;
+        $strand = trim($_GET['strand'] ?? '');
+
+        if ($id) {
+            $stmt = $pdo->prepare('SELECT * FROM academic_records WHERE id = ?');
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                jsonError('Academic record not found.', 404);
+            }
+            $secKey = strtolower(trim($row['section_name']));
+            $stCount = 0;
+            try {
+                $cStmt = $pdo->prepare("
+                    SELECT COUNT(DISTINCT sp.id)
+                    FROM student_profiles sp
+                    INNER JOIN users u ON (u.id = sp.user_id OR (u.role = 'student' AND (
+                        (sp.email IS NOT NULL AND sp.email != '' AND LOWER(TRIM(sp.email)) = LOWER(TRIM(u.email)))
+                        OR LOWER(TRIM(sp.full_name)) = LOWER(TRIM(u.full_name))
+                        OR (sp.lrn IS NOT NULL AND sp.lrn != '' AND sp.lrn = u.username)
+                    )))
+                    WHERE u.role = 'student' AND u.status = 'active' AND sp.status = 'active'
+                      AND LOWER(TRIM(sp.section)) = ?
+                ");
+                $cStmt->execute([$secKey]);
+                $stCount = (int)$cStmt->fetchColumn();
+            } catch (Throwable $e) {}
+
+            $rawTeacher = trim($row['teacher_name'] ?? '');
+            $teacherName = '';
+            if ($rawTeacher !== '') {
+                $tCheck = $pdo->prepare("SELECT full_name FROM users WHERE role IN ('teacher', 'adviser') AND (LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(username)) = LOWER(TRIM(?))) AND status = 'active' LIMIT 1");
+                $tCheck->execute([$rawTeacher, $rawTeacher]);
+                $teacherName = $tCheck->fetchColumn() ?: '';
+            }
+            if (empty($teacherName) && $secKey !== '') {
+                $tStmt = $pdo->prepare("SELECT full_name FROM users WHERE role IN ('teacher', 'adviser') AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND status = 'active' LIMIT 1");
+                $tStmt->execute([$row['section_name']]);
+                $teacherName = $tStmt->fetchColumn() ?: '';
+            }
+
+            jsonSuccess([
+                'id' => (int)$row['id'],
+                'strandCode' => $row['strand_code'],
+                'strandName' => $row['strand_name'],
+                'sectionName' => $row['section_name'],
+                'teacherName' => $teacherName,
+                'schoolYear' => $row['school_year'],
+                'requiredHours' => (int)$row['required_hours'],
+                'studentCount' => (int)$stCount,
+                'status' => $row['status'],
+                'createdAt' => $row['created_at'],
+                'updatedAt' => $row['updated_at']
+            ]);
+        }
+
+        $query = 'SELECT * FROM academic_records';
+        $params = [];
+        if ($strand !== '') {
+            $query .= ' WHERE strand_code = ?';
+            $params[] = $strand;
+        }
+        $query .= ' ORDER BY strand_code ASC, section_name ASC';
+
+        $stmt = $pdo->prepare($query);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        // Deduplicate rows defensively by strand_code + section_name + school_year
+        $uniqueRowsMap = [];
+        foreach ($rows as $r) {
+            $uKey = strtolower(trim($r['strand_code'])) . '::' . strtolower(trim($r['section_name'])) . '::' . strtolower(trim($r['school_year']));
+            if (!isset($uniqueRowsMap[$uKey])) {
+                $uniqueRowsMap[$uKey] = $r;
+            } else {
+                if (empty(trim($uniqueRowsMap[$uKey]['teacher_name'] ?? '')) && !empty(trim($r['teacher_name'] ?? ''))) {
+                    $uniqueRowsMap[$uKey]['teacher_name'] = $r['teacher_name'];
+                }
+            }
+        }
+        $rows = array_values($uniqueRowsMap);
+
+        // Clean up any orphaned student profiles whose user account was deleted from users
+        try {
+            $pdo->exec("
+                DELETE sp FROM student_profiles sp
+                LEFT JOIN users u ON (u.id = sp.user_id OR (u.role = 'student' AND (
+                    (sp.email IS NOT NULL AND sp.email != '' AND LOWER(TRIM(sp.email)) = LOWER(TRIM(u.email)))
+                    OR LOWER(TRIM(sp.full_name)) = LOWER(TRIM(u.full_name))
+                    OR (sp.lrn IS NOT NULL AND sp.lrn != '' AND sp.lrn = u.username)
+                )))
+                WHERE u.id IS NULL OR u.role != 'student' OR u.status != 'active'
+            ");
+        } catch (Throwable $e) {}
+
+        // Fetch actual student counts per section (active student accounts only)
+        $countsMap = [];
+        try {
+            $cRows = $pdo->query("
+                SELECT LOWER(TRIM(sp.section)) as sec, COUNT(DISTINCT sp.id) as cnt
+                FROM student_profiles sp
+                INNER JOIN users u ON (u.id = sp.user_id OR (u.role = 'student' AND (
+                    (sp.email IS NOT NULL AND sp.email != '' AND LOWER(TRIM(sp.email)) = LOWER(TRIM(u.email)))
+                    OR LOWER(TRIM(sp.full_name)) = LOWER(TRIM(u.full_name))
+                    OR (sp.lrn IS NOT NULL AND sp.lrn != '' AND sp.lrn = u.username)
+                )))
+                WHERE u.role = 'student' AND u.status = 'active' AND sp.status = 'active'
+                  AND sp.section IS NOT NULL AND TRIM(sp.section) != ''
+                GROUP BY LOWER(TRIM(sp.section))
+            ")->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($cRows as $cr) {
+                $countsMap[strtolower($cr['sec'])] = (int)$cr['cnt'];
+            }
+        } catch (Throwable $e) {}
+
+        // Fetch valid active teachers by section assignment and name
+        $teachersMap = [];
+        $activeTeacherNames = [];
+        try {
+            $tRows = $pdo->query("SELECT TRIM(section_assignment) as sec, full_name, username FROM users WHERE role IN ('teacher', 'adviser') AND status = 'active'")->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($tRows as $tr) {
+                if (!empty($tr['sec'])) {
+                    $teachersMap[strtolower($tr['sec'])] = $tr['full_name'];
+                }
+                if (!empty($tr['full_name'])) {
+                    $activeTeacherNames[strtolower(trim($tr['full_name']))] = $tr['full_name'];
+                }
+                if (!empty($tr['username'])) {
+                    $activeTeacherNames[strtolower(trim($tr['username']))] = $tr['full_name'];
+                }
+            }
+        } catch (Throwable $e) {}
+
+        // Map real database records
+        $data = array_map(function($r) use ($countsMap, $teachersMap, $activeTeacherNames, $pdo) {
+            $secKey = strtolower(trim($r['section_name']));
+            $rawTeacher = trim($r['teacher_name'] ?? '');
+
+            // Ensure assigned teacher is currently an active user with role teacher/adviser
+            $teacher = '';
+            if ($rawTeacher !== '' && isset($activeTeacherNames[strtolower($rawTeacher)])) {
+                $teacher = $activeTeacherNames[strtolower($rawTeacher)];
+            } elseif (isset($teachersMap[$secKey])) {
+                $teacher = $teachersMap[$secKey];
+            } else {
+                $teacher = '';
+                if ($rawTeacher !== '') {
+                    // Automatically clean up deleted/inactive teacher from database
+                    try {
+                        $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE id = ?')->execute([(int)$r['id']]);
+                    } catch (Throwable $e) {}
+                }
+            }
+
+            $stCount = $countsMap[$secKey] ?? 0;
+
+            return [
+                'id' => (int)$r['id'],
+                'strandCode' => $r['strand_code'],
+                'strandName' => $r['strand_name'],
+                'sectionName' => $r['section_name'],
+                'teacherName' => $teacher,
+                'schoolYear' => $r['school_year'],
+                'requiredHours' => (int)$r['required_hours'],
+                'studentCount' => (int)$stCount,
+                'status' => $r['status'],
+                'createdAt' => $r['created_at'],
+                'updatedAt' => $r['updated_at']
+            ];
+        }, $rows);
+
+        jsonSuccess($data);
+    }
+
+    if ($method === 'POST') {
+        $input = getJsonInput();
+        $actor = actorFromRequest($input);
+
+        $strandCode = trim($input['strandCode'] ?? $input['strand_code'] ?? '');
+        $strandName = formatFormalTitleCase($input['strandName'] ?? $input['strand_name'] ?? '');
+        $sectionName = formatFormalTitleCase($input['sectionName'] ?? $input['section_name'] ?? '');
+        $teacherName = formatFormalTitleCase($input['teacherName'] ?? $input['teacher_name'] ?? '');
+        $schoolYear = trim($input['schoolYear'] ?? $input['school_year'] ?? '2026-2027');
+        $requiredHours = (int)($input['requiredHours'] ?? $input['required_hours'] ?? 80);
+        $status = trim($input['status'] ?? 'active');
+
+        // Automatically assign teacher who is assigned to this section in users
+        if ($sectionName !== '') {
+            $tStmt = $pdo->prepare("SELECT full_name FROM users WHERE role IN ('teacher', 'adviser') AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND status = 'active' LIMIT 1");
+            $tStmt->execute([$sectionName]);
+            $foundTeacher = $tStmt->fetchColumn() ?: '';
+            if ($foundTeacher) {
+                $teacherName = $foundTeacher;
+            } elseif ($teacherName !== '') {
+                $vStmt = $pdo->prepare("SELECT full_name FROM users WHERE role IN ('teacher', 'adviser') AND (LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(username)) = LOWER(TRIM(?))) AND status = 'active' LIMIT 1");
+                $vStmt->execute([$teacherName, $teacherName]);
+                $teacherName = $vStmt->fetchColumn() ?: '';
+            }
+        }
+
+        if ($strandCode === '' || $strandName === '' || $sectionName === '') {
+            jsonError('Strand Code, Strand Name, and Section Name are required.');
+        }
+
+        // Duplicate check: ensure section under strand and school year is unique
+        $dupStmt = $pdo->prepare('
+            SELECT id, strand_code, section_name, school_year 
+            FROM academic_records 
+            WHERE LOWER(TRIM(strand_code)) = LOWER(TRIM(?))
+              AND LOWER(TRIM(section_name)) = LOWER(TRIM(?))
+              AND LOWER(TRIM(school_year)) = LOWER(TRIM(?))
+            LIMIT 1
+        ');
+        $dupStmt->execute([$strandCode, $sectionName, $schoolYear]);
+        if ($dupStmt->fetch()) {
+            jsonError("Section '{$sectionName}' already exists under strand '{$strandCode}' for school year {$schoolYear}.", 409);
+        }
+
+        $stmt = $pdo->prepare('
+            INSERT INTO academic_records (strand_code, strand_name, section_name, teacher_name, school_year, required_hours, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ');
+        $stmt->execute([$strandCode, $strandName, $sectionName, $teacherName ?: null, $schoolYear, $requiredHours, $status]);
+        $newId = (int)$pdo->lastInsertId();
+
+        logAudit(
+            $pdo,
+            $actor['username'],
+            $actor['userId'],
+            'Created academic record',
+            'academic_record',
+            $newId,
+            'success',
+            "Strand: {$strandCode} | Section: {$sectionName} | SY: {$schoolYear}"
+        );
+
+        jsonSuccess([
+            'id' => $newId,
+            'strandCode' => $strandCode,
+            'strandName' => $strandName,
+            'sectionName' => $sectionName,
+            'teacherName' => $teacherName,
+            'schoolYear' => $schoolYear,
+            'requiredHours' => $requiredHours,
+            'studentCount' => 0,
+            'status' => $status,
+            'createdAt' => date('Y-m-d H:i:s'),
+            'updatedAt' => date('Y-m-d H:i:s')
+        ]);
+    }
+
+    if ($method === 'PUT' || $method === 'PATCH') {
+        $input = getJsonInput();
+        $actor = actorFromRequest($input);
+        $id = isset($input['id']) ? (int)$input['id'] : (isset($_GET['id']) ? (int)$_GET['id'] : null);
+
+        if (!$id) {
+            jsonError('Academic record ID is required for update.');
+        }
+
+        $stmt = $pdo->prepare('SELECT * FROM academic_records WHERE id = ?');
+        $stmt->execute([$id]);
+        $existing = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$existing) {
+            jsonError('Academic record not found.', 404);
+        }
+
+        $strandCode = trim($input['strandCode'] ?? $input['strand_code'] ?? $existing['strand_code']);
+        $strandName = formatFormalTitleCase($input['strandName'] ?? $input['strand_name'] ?? $existing['strand_name']);
+        $sectionName = formatFormalTitleCase($input['sectionName'] ?? $input['section_name'] ?? $existing['section_name']);
+        $teacherName = formatFormalTitleCase($input['teacherName'] ?? $input['teacher_name'] ?? $existing['teacher_name'] ?? '');
+        $schoolYear = trim($input['schoolYear'] ?? $input['school_year'] ?? $existing['school_year']);
+        $requiredHours = (int)($input['requiredHours'] ?? $input['required_hours'] ?? $existing['required_hours']);
+        $status = trim($input['status'] ?? $existing['status']);
+
+        // Automatically assign teacher who is assigned to this section in users
+        if ($sectionName !== '') {
+            $tStmt = $pdo->prepare("SELECT full_name FROM users WHERE role IN ('teacher', 'adviser') AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND status = 'active' LIMIT 1");
+            $tStmt->execute([$sectionName]);
+            $foundTeacher = $tStmt->fetchColumn() ?: '';
+            if ($foundTeacher) {
+                $teacherName = $foundTeacher;
+            } elseif ($teacherName !== '') {
+                $vStmt = $pdo->prepare("SELECT full_name FROM users WHERE role IN ('teacher', 'adviser') AND (LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(username)) = LOWER(TRIM(?))) AND status = 'active' LIMIT 1");
+                $vStmt->execute([$teacherName, $teacherName]);
+                $teacherName = $vStmt->fetchColumn() ?: '';
+            }
+        }
+
+        // Duplicate check on update if section name, strand, or school year conflicts with another record
+        $dupCheckStmt = $pdo->prepare('
+            SELECT id FROM academic_records
+            WHERE LOWER(TRIM(strand_code)) = LOWER(TRIM(?))
+              AND LOWER(TRIM(section_name)) = LOWER(TRIM(?))
+              AND LOWER(TRIM(school_year)) = LOWER(TRIM(?))
+              AND id != ?
+            LIMIT 1
+        ');
+        $dupCheckStmt->execute([$strandCode, $sectionName, $schoolYear, $id]);
+        if ($dupCheckStmt->fetch()) {
+            jsonError("Section '{$sectionName}' already exists under strand '{$strandCode}' for school year {$schoolYear}.", 409);
+        }
+
+        $updateStmt = $pdo->prepare('
+            UPDATE academic_records
+            SET strand_code = ?, strand_name = ?, section_name = ?, teacher_name = ?, school_year = ?, required_hours = ?, status = ?
+            WHERE id = ?
+        ');
+        $updateStmt->execute([$strandCode, $strandName, $sectionName, $teacherName ?: null, $schoolYear, $requiredHours, $status, $id]);
+
+        logAudit(
+            $pdo,
+            $actor['username'],
+            $actor['userId'],
+            'Updated academic record',
+            'academic_record',
+            $id,
+            'success',
+            "Strand: {$strandCode} | Section: {$sectionName}"
+        );
+
+        jsonSuccess([
+            'id' => $id,
+            'strandCode' => $strandCode,
+            'strandName' => $strandName,
+            'sectionName' => $sectionName,
+            'teacherName' => $teacherName,
+            'schoolYear' => $schoolYear,
+            'requiredHours' => $requiredHours,
+            'status' => $status,
+            'createdAt' => $existing['created_at'],
+            'updatedAt' => date('Y-m-d H:i:s')
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $input = getJsonInput();
+        $actor = actorFromRequest($input);
+        $id = isset($input['id']) ? (int)$input['id'] : (isset($_GET['id']) ? (int)$_GET['id'] : null);
+
+        if (!$id && (!empty($input['strandCode']) || !empty($input['strand_code']) || !empty($_GET['strandCode']) || !empty($_GET['strand_code']))) {
+            $sc = trim($input['strandCode'] ?? $input['strand_code'] ?? $_GET['strandCode'] ?? $_GET['strand_code'] ?? '');
+            $sn = trim($input['sectionName'] ?? $input['section_name'] ?? $_GET['sectionName'] ?? $_GET['section_name'] ?? '');
+            $findSql = 'SELECT id, strand_code, section_name FROM academic_records WHERE strand_code = ?' . ($sn !== '' ? ' AND section_name = ?' : '') . ' LIMIT 1';
+            $findStmt = $pdo->prepare($findSql);
+            if ($sn !== '') {
+                $findStmt->execute([$sc, $sn]);
+            } else {
+                $findStmt->execute([$sc]);
+            }
+            $foundRec = $findStmt->fetch(PDO::FETCH_ASSOC);
+            if ($foundRec) {
+                $id = (int)$foundRec['id'];
+            }
+        }
+
+        if (!$id) {
+            jsonError('Academic record ID is required for deletion.');
+        }
+
+        $stmt = $pdo->prepare('SELECT strand_code, section_name FROM academic_records WHERE id = ?');
+        $stmt->execute([$id]);
+        $rec = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$rec) {
+            jsonError('Academic record not found.', 404);
+        }
+
+        $sc = trim($rec['strand_code'] ?? '');
+        $sn = trim($rec['section_name'] ?? '');
+
+        // Check if there are real students in database
+        $checkStmt = $pdo->prepare('
+            SELECT COUNT(*) FROM student_profiles 
+            WHERE (LOWER(TRIM(track)) = LOWER(?) OR LOWER(TRIM(strand)) = LOWER(?) OR LOWER(TRIM(track)) LIKE ? OR LOWER(TRIM(strand)) LIKE ?)
+              AND (LOWER(TRIM(section)) = LOWER(?) OR LOWER(TRIM(section)) LIKE ? OR ? = "")
+        ');
+        $checkStmt->execute([$sc, $sc, "%{$sc}%", "%{$sc}%", $sn, "%{$sn}%", $sn]);
+        $assignedCount = (int)$checkStmt->fetchColumn();
+
+        if ($assignedCount > 0) {
+            jsonError("Cannot delete '{$sc} - {$sn}': There are {$assignedCount} student intern(s) currently enrolled or assigned to this strand/section.", 400);
+        }
+
+        $delStmt = $pdo->prepare('DELETE FROM academic_records WHERE id = ?');
+        $delStmt->execute([$id]);
+
+        logAudit(
+            $pdo,
+            $actor['username'],
+            $actor['userId'],
+            'Deleted academic record',
+            'academic_record',
+            $id,
+            'success',
+            "Strand: " . ($rec['strand_code'] ?? 'ID ' . $id) . " | Section: " . ($rec['section_name'] ?? '')
+        );
+
+        jsonSuccess(['deleted' => true, 'id' => $id]);
+    }
+
+    jsonError('Method not allowed.', 405);
+} catch (Throwable $e) {
+    jsonError($e->getMessage(), 500);
+}

@@ -1,0 +1,1387 @@
+<?php
+
+require_once __DIR__ . '/config/database.php';
+require_once __DIR__ . '/helpers.php';
+
+setCorsHeaders();
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit;
+}
+
+try {
+    $pdo = getConnection();
+    ensureStudentProfileNameColumns($pdo);
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN shift_start_time TIME NOT NULL DEFAULT '08:00:00' AFTER company_assignment"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN semester VARCHAR(20) NOT NULL DEFAULT '1st Semester'"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN strand VARCHAR(100) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN monitor_id INT NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN monitor_username VARCHAR(50) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN monitor_name VARCHAR(255) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN job_description TEXT NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN job_title VARCHAR(255) NULL"); } catch (Throwable $e) {}
+    $method = $_SERVER['REQUEST_METHOD'];
+    $rawInput = getJsonInput();
+    if ($method === 'POST') {
+        $override = $_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE'] ?? ($_GET['_method'] ?? ($rawInput['_method'] ?? ''));
+        if (!empty($override)) {
+            $method = strtoupper(trim($override));
+        } elseif (isset($_GET['id']) || (isset($rawInput['id']) && (int)$rawInput['id'] > 0 && empty($rawInput['action_create']))) {
+            $method = 'PATCH';
+        }
+    }
+
+    requireAuth();
+
+    if ($method === 'GET') {
+        
+        if (isset($_GET['me']) && $_GET['me'] == '1') {
+            $sessionUser = getCurrentUserSession();
+            if (!$sessionUser) {
+                $actor = actorFromRequest(getJsonInput());
+                if (!empty($actor['username']) && $actor['username'] !== 'guest') {
+                    $sessionUser = $actor;
+                }
+            }
+            if (!$sessionUser) {
+                $qUser = trim($_GET['username'] ?? '');
+                $qId = (int)($_GET['userId'] ?? ($_GET['user_id'] ?? 0));
+                if ($qUser !== '' || $qId > 0) {
+                    $stmtU = $pdo->prepare('SELECT id, username, email, full_name, role, company_assignment, section_assignment, photo FROM users WHERE id = ? OR username = ? LIMIT 1');
+                    $stmtU->execute([$qId, $qUser]);
+                    $sessionUser = $stmtU->fetch(PDO::FETCH_ASSOC);
+                }
+            }
+            if (!$sessionUser) {
+                jsonError('Not authenticated.', 401);
+            }
+            $role = strtolower($sessionUser['role'] ?? '');
+            if ($role !== 'student') {
+                jsonError('Only student accounts can use this endpoint.', 403);
+            }
+            $authUsername = $sessionUser['username'] ?? '';
+            $authUserId = (int)($sessionUser['id'] ?? 0);
+            $authEmail = $sessionUser['email'] ?? '';
+            $authFullName = $sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? '');
+
+            $row = null;
+            if ($authUserId > 0) {
+                $stmt = $pdo->prepare('SELECT * FROM student_profiles WHERE user_id = ? ORDER BY id DESC LIMIT 1');
+                $stmt->execute([$authUserId]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            }
+
+            if (!$row && $authEmail !== '') {
+                $stmt = $pdo->prepare('SELECT * FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND LOWER(email) = LOWER(?) ORDER BY id DESC LIMIT 1');
+                $stmt->execute([$authEmail]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+                if ($row && $authUserId > 0) {
+                    $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$authUserId, $row['id']]);
+                    $row['user_id'] = $authUserId;
+                }
+            }
+
+            if (!$row && $authFullName !== '') {
+                $stmt = $pdo->prepare('SELECT * FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
+                $stmt->execute([$authFullName]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+                if ($row && $authUserId > 0) {
+                    $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$authUserId, $row['id']]);
+                    $row['user_id'] = $authUserId;
+                }
+            }
+
+            if (!$row && $authUsername !== '') {
+                $stmt2 = $pdo->prepare('
+                    SELECT sp.* FROM student_profiles sp
+                    INNER JOIN users u ON (u.email = sp.email OR u.full_name = sp.full_name OR u.id = sp.user_id)
+                    WHERE (sp.user_id IS NULL OR sp.user_id = 0) AND (u.username = ? OR u.id = ?)
+                    LIMIT 1
+                ');
+                $stmt2->execute([$authUsername, $authUserId]);
+                $row = $stmt2->fetch(PDO::FETCH_ASSOC);
+                if ($row && $authUserId > 0) {
+                    $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$authUserId, $row['id']]);
+                    $row['user_id'] = $authUserId;
+                }
+            }
+
+            if (!$row && $authUserId > 0) {
+                $lrn = $sessionUser['lrn'] ?? ('123' . str_pad((string)$authUserId, 9, '0', STR_PAD_LEFT));
+                $track = $sessionUser['track'] ?? 'TVL-ICT';
+                $section = $sessionUser['section'] ?? 'A';
+                $company = $sessionUser['companyAssignment'] ?? ($sessionUser['company'] ?? null);
+                $ins = $pdo->prepare('
+                    INSERT INTO student_profiles (user_id, full_name, lrn, track, section, school_year, company_assignment, email, status)
+                    VALUES (?, ?, ?, ?, ?, "2026-2027", ?, ?, "active")
+                ');
+                $ins->execute([
+                    $authUserId,
+                    $authFullName ?: $authUsername,
+                    $lrn,
+                    $track,
+                    $section,
+                    $company,
+                    $authEmail ?: "{$authUsername}@tshs.edu.ph"
+                ]);
+                $stmt = $pdo->prepare('SELECT * FROM student_profiles WHERE user_id = ? LIMIT 1');
+                $stmt->execute([$authUserId]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            }
+
+            if ($row) {
+                $sfCheck = $pdo->prepare('SELECT face_photo, face_descriptor, updated_at FROM student_faces WHERE (student_id = ? AND student_id > 0) OR (username = ? AND username != "") LIMIT 1');
+                $sfCheck->execute([(int)$row['id'], $authUsername]);
+                $sfRow = $sfCheck->fetch(PDO::FETCH_ASSOC);
+                if ($sfRow) {
+                    if (empty($row['face_photo']) && !empty($sfRow['face_photo'])) {
+                        $row['face_photo'] = $sfRow['face_photo'];
+                    }
+                    if (empty($row['face_descriptor']) && !empty($sfRow['face_descriptor'])) {
+                        $row['face_descriptor'] = $sfRow['face_descriptor'];
+                    }
+                }
+                if (empty($row['photo']) && $authUserId > 0) {
+                    $uPhotoStmt = $pdo->prepare('SELECT photo FROM users WHERE id = ? LIMIT 1');
+                    $uPhotoStmt->execute([$authUserId]);
+                    $uPhoto = $uPhotoStmt->fetchColumn();
+                    if (!empty($uPhoto)) {
+                        $row['photo'] = $uPhoto;
+                    }
+                }
+                $row['portal_username'] = $authUsername;
+                $row['has_face_registered'] = (!empty($row['face_descriptor']) || (!empty($sfRow['face_descriptor']))) ? 1 : 0;
+            }
+
+            jsonSuccess($row ? [$row] : []);
+        }
+
+        $enrichedSelect = '
+            SELECT 
+                sp.*,
+                COALESCE(
+                    NULLIF(sp.email, ""),
+                    (SELECT sri.email FROM student_roster_imports sri
+                     WHERE ((sp.lrn != "" AND sri.lrn = sp.lrn) OR LOWER(TRIM(sri.full_name)) = LOWER(TRIM(sp.full_name)))
+                       AND sri.email IS NOT NULL AND sri.email != ""
+                     ORDER BY sri.id DESC LIMIT 1),
+                    NULLIF(u.email, ""),
+                    ""
+                ) AS email,
+                u.username AS portal_username,
+                COALESCE(NULLIF(sp.supervisor_name, ""), sup_u.full_name) AS supervisor_name,
+                COALESCE(NULLIF(sp.supervisor_username, ""), sup_u.username) AS supervisor_username,
+                COALESCE(NULLIF(sp.monitor_name, ""), mon_u.full_name) AS monitor_name,
+                COALESCE(NULLIF(sp.monitor_username, ""), mon_u.username) AS monitor_username,
+                sup_u.contact_number AS supervisor_contact,
+                sup_u.email AS supervisor_email,
+                COALESCE(NULLIF(sp.photo, ""), NULLIF(u.photo, ""), NULLIF(sp.face_photo, ""), NULLIF(sf.face_photo, "")) AS photo,
+                COALESCE(NULLIF(sp.face_photo, ""), NULLIF(sf.face_photo, "")) AS face_photo,
+                COALESCE(NULLIF(sp.contact_number, ""), NULLIF(sis.cellphone_number, ""), NULLIF(u.contact_number, "")) AS contact_number,
+                COALESCE(NULLIF(sp.address, ""), NULLIF(sis.permanent_address, "")) AS address,
+                COALESCE(NULLIF(sp.guardian, ""), NULLIF(sis.guardian_name, ""), NULLIF(sis.father_name, ""), NULLIF(sis.mother_name, "")) AS guardian,
+                COALESCE(NULLIF(sp.dob, ""), NULLIF(sis.date_of_birth, "")) AS dob,
+                sis.id AS sis_id,
+                sis.cellphone_number AS sis_cellphone,
+                sis.permanent_address AS sis_address,
+                sis.guardian_name AS sis_guardian,
+                sis.career_path AS sis_career_path,
+                sis.immersion_expectations AS sis_expectations,
+                sis.hobbies AS sis_hobbies,
+                sis.allergies AS sis_allergies,
+                sis.submitted_at AS sis_submitted_at,
+                CASE WHEN sis.id IS NOT NULL THEN 1 ELSE 0 END AS has_info_sheet,
+                CASE WHEN sf.face_descriptor IS NOT NULL OR sp.face_descriptor IS NOT NULL THEN 1 ELSE 0 END AS has_face_registered,
+                COALESCE(sf.face_descriptor, sp.face_descriptor) AS face_descriptor,
+                COALESCE(sf.updated_at, sp.face_registered_at) AS face_registered_at
+            FROM student_profiles sp
+            LEFT JOIN users u ON (u.id = sp.user_id AND u.role = "student")
+            LEFT JOIN users sup_u ON (sup_u.id = sp.supervisor_id)
+            LEFT JOIN users mon_u ON (mon_u.id = sp.monitor_id)
+            LEFT JOIN student_information_sheets sis ON (sis.student_id = sp.id OR LOWER(TRIM(sis.name)) = LOWER(TRIM(sp.full_name)))
+            LEFT JOIN student_faces sf ON (sf.student_id = sp.id OR (u.username IS NOT NULL AND sf.username = u.username))
+        ';
+
+        $id = isset($_GET['id']) ? (int)$_GET['id'] : (isset($_GET['student_id']) ? (int)$_GET['student_id'] : 0);
+        $name = trim($_GET['name'] ?? ($_GET['fullName'] ?? ($_GET['full_name'] ?? '')));
+        $lrn = trim($_GET['lrn'] ?? '');
+        $username = trim($_GET['username'] ?? '');
+        $email = trim($_GET['email'] ?? '');
+        $teacherUser = trim($_GET['teacher_username'] ?? ($_GET['teacher'] ?? ''));
+        $teacherId = isset($_GET['teacher_id']) ? (int)$_GET['teacher_id'] : 0;
+        $teacherName = trim($_GET['teacher_name'] ?? ($_GET['teacherName'] ?? ''));
+        $company = trim($_GET['company'] ?? ($_GET['company_assignment'] ?? ''));
+
+        if ($id > 0 || $name !== '' || $lrn !== '' || $username !== '' || $email !== '') {
+            $whereClause = [];
+            $whereParams = [];
+            if ($id > 0) {
+                $whereClause[] = '(sp.id = ? OR sp.user_id = ?)';
+                $whereParams[] = $id;
+                $whereParams[] = $id;
+            }
+            if ($name !== '') {
+                $whereClause[] = '(LOWER(TRIM(sp.full_name)) = LOWER(TRIM(?)) OR sp.full_name = ? OR LOWER(TRIM(u.full_name)) = LOWER(TRIM(?)))';
+                $whereParams[] = $name;
+                $whereParams[] = $name;
+                $whereParams[] = $name;
+            }
+            if ($lrn !== '') {
+                $whereClause[] = 'sp.lrn = ?';
+                $whereParams[] = $lrn;
+            }
+            if ($username !== '') {
+                $whereClause[] = '(u.username = ? OR sp.email = ? OR sp.email LIKE ?)';
+                $whereParams[] = $username;
+                $whereParams[] = $username;
+                $whereParams[] = "{$username}@%";
+            }
+            if ($email !== '') {
+                $whereClause[] = '(sp.email = ? OR u.email = ?)';
+                $whereParams[] = $email;
+                $whereParams[] = $email;
+            }
+
+            $sql = $enrichedSelect . ' WHERE ' . implode(' AND ', $whereClause) . ' GROUP BY sp.id LIMIT 1';
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($whereParams);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($row) {
+                jsonSuccess([$row]);
+            } else {
+                jsonSuccess([]);
+            }
+        }
+
+        if ($teacherId > 0 || $teacherUser !== '' || $teacherName !== '') {
+            $allowedTeacherRosterRoles = ['teacher', 'admin', 'adviser', 'monitor', 'coordinator', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor'];
+            $sessionUser = getCurrentUserSession();
+            $sessionRole = strtolower(trim($sessionUser['role'] ?? ''));
+            if (!$sessionUser || !in_array($sessionRole, $allowedTeacherRosterRoles, true)) {
+                $actor = actorFromRequest(getJsonInput());
+                $actorUsername = trim((string)($actor['username'] ?? ''));
+                $actorId = (int)($actor['userId'] ?? 0);
+                if (($actorUsername !== '' && strtolower($actorUsername) !== 'guest') || $actorId > 0) {
+                    $dbActor = lookupUserByUsernameOrId($pdo, $actorUsername, $actorId);
+                    if ($dbActor && in_array(strtolower(trim($dbActor['role'] ?? '')), $allowedTeacherRosterRoles, true)) {
+                        $sessionUser = [
+                            'id'       => (int)$dbActor['id'],
+                            'username' => $dbActor['username'],
+                            'role'     => strtolower(trim($dbActor['role']))
+                        ];
+                        $sessionRole = $sessionUser['role'];
+                    }
+                }
+            }
+            if (!$sessionUser || !in_array($sessionRole, $allowedTeacherRosterRoles, true)) {
+                jsonError('Not authorized to view this roster.', 403);
+            }
+
+            $teacherSection = '';
+            $teacherTrack = '';
+            if ($teacherId > 0) {
+                $tQuery = $pdo->prepare('SELECT section_assignment, track FROM users WHERE id = ? LIMIT 1');
+                $tQuery->execute([$teacherId]);
+                $tInfo = $tQuery->fetch(PDO::FETCH_ASSOC);
+                if ($tInfo) {
+                    $teacherSection = trim($tInfo['section_assignment'] ?? '');
+                    $teacherTrack = trim($tInfo['track'] ?? '');
+                }
+            } elseif ($teacherUser !== '') {
+                $tQuery = $pdo->prepare('SELECT section_assignment, track FROM users WHERE username = ? LIMIT 1');
+                $tQuery->execute([$teacherUser]);
+                $tInfo = $tQuery->fetch(PDO::FETCH_ASSOC);
+                if ($tInfo) {
+                    $teacherSection = trim($tInfo['section_assignment'] ?? '');
+                    $teacherTrack = trim($tInfo['track'] ?? '');
+                }
+            }
+
+            $stmt = $pdo->prepare($enrichedSelect . '
+                WHERE (
+                    (sp.teacher_id = ? AND sp.teacher_id > 0) 
+                    OR (sp.teacher_username = ? AND sp.teacher_username != "")
+                    OR (? != "" AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
+                    OR (? != "" AND sp.section = ? AND (? = "" OR sp.track = ?))
+                )
+                AND (sp.full_name != ? OR ? = "")
+                GROUP BY sp.id
+                ORDER BY sp.full_name ASC
+            ');
+            $stmt->execute([
+                $teacherId,
+                $teacherUser,
+                $teacherName,
+                "%{$teacherName}%",
+                $teacherName,
+                $teacherSection,
+                $teacherSection,
+                $teacherTrack,
+                $teacherTrack,
+                $teacherName,
+                $teacherName
+            ]);
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            jsonSuccess($rows);
+        }
+
+        $supervisorId = isset($_GET['supervisor_id']) ? (int)$_GET['supervisor_id'] : (isset($_GET['supervisorId']) ? (int)$_GET['supervisorId'] : 0);
+        $supervisorUsername = trim($_GET['supervisor_username'] ?? ($_GET['supervisorUsername'] ?? ($_GET['supervisor'] ?? '')));
+
+        $sessionUser = getCurrentUserSession();
+        if ($sessionUser && strtolower($sessionUser['role'] ?? '') === 'supervisor') {
+            if ($supervisorId <= 0 && !empty($sessionUser['id'])) {
+                $supervisorId = (int)$sessionUser['id'];
+            }
+            if ($supervisorUsername === '' && !empty($sessionUser['username'])) {
+                $supervisorUsername = $sessionUser['username'];
+            }
+        }
+
+        if ($supervisorId > 0 || $supervisorUsername !== '') {
+            $supWhere = [];
+            $supParams = [];
+            if ($supervisorId > 0) {
+                $supWhere[] = '(sp.supervisor_id = ? OR sp.id IN (SELECT student_id FROM student_assignments WHERE supervisor_id = ?))';
+                $supParams[] = $supervisorId;
+                $supParams[] = $supervisorId;
+            }
+            if ($supervisorUsername !== '') {
+                $supWhere[] = '(sp.supervisor_username = ? OR sp.id IN (SELECT student_id FROM student_assignments WHERE supervisor_username = ?))';
+                $supParams[] = $supervisorUsername;
+                $supParams[] = $supervisorUsername;
+            }
+            $stmt = $pdo->prepare($enrichedSelect . '
+                WHERE (' . implode(' OR ', $supWhere) . ')
+                AND (u.id IS NOT NULL OR sp.user_id IS NOT NULL)
+                GROUP BY sp.id
+                ORDER BY sp.full_name ASC
+            ');
+            $stmt->execute($supParams);
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            jsonSuccess($rows);
+        }
+
+        if ($company !== '') {
+            $stmt = $pdo->prepare($enrichedSelect . '
+                WHERE (sp.company_assignment = ? OR sp.company_assignment LIKE ?)
+                AND (u.id IS NOT NULL OR sp.user_id IS NOT NULL)
+                GROUP BY sp.id
+                ORDER BY sp.full_name ASC
+            ');
+            $stmt->execute([$company, "%{$company}%"]);
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            jsonSuccess($rows);
+        }
+
+        $schoolYearFilter = trim($_GET['school_year'] ?? ($_GET['schoolYear'] ?? ''));
+        $semesterFilter   = trim($_GET['semester'] ?? '');
+        $sectionFilter    = trim($_GET['section'] ?? '');
+        $strandFilter     = trim($_GET['strand'] ?? ($_GET['track'] ?? ''));
+
+        $query = $enrichedSelect . ' WHERE 1=1';
+        $params = [];
+        if ($schoolYearFilter !== '' && $schoolYearFilter !== 'all') {
+            $query .= ' AND sp.school_year = ?';
+            $params[] = $schoolYearFilter;
+        }
+        if ($semesterFilter !== '' && $semesterFilter !== 'all') {
+            $query .= ' AND sp.semester = ?';
+            $params[] = $semesterFilter;
+        }
+        if ($sectionFilter !== '' && $sectionFilter !== 'all') {
+            $query .= ' AND sp.section = ?';
+            $params[] = $sectionFilter;
+        }
+        if ($strandFilter !== '' && $strandFilter !== 'all') {
+            $query .= ' AND (sp.track = ? OR sp.strand = ?)';
+            $params[] = $strandFilter;
+            $params[] = $strandFilter;
+        }
+        $query .= ' GROUP BY sp.id ORDER BY sp.full_name ASC';
+
+        $stmt = $pdo->prepare($query);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        jsonSuccess($rows);
+    }
+
+    if ($method === 'POST') {
+        $input = getJsonInput();
+        $actor = actorFromRequest($input);
+
+        $nameParts = resolvePersonNameParts($input);
+        $fullName = $nameParts['fullName'];
+        $firstName = $nameParts['firstName'];
+        $middleName = $nameParts['middleName'];
+        $lastName = $nameParts['lastName'];
+        $suffix = $nameParts['suffix'];
+        $lrn = trim($input['lrn'] ?? '');
+        $track = trim($input['track'] ?? 'TVL-ICT');
+        $section = trim($input['section'] ?? 'A');
+        $schoolYear = trim($input['schoolYear'] ?? ($input['school_year'] ?? '2026-2027'));
+        $companyAssignment = trim($input['companyAssignment'] ?? ($input['company_assignment'] ?? ''));
+        $contactNumber = trim($input['contactNumber'] ?? ($input['contact_number'] ?? ($input['contact'] ?? '')));
+        $email = trim($input['email'] ?? '');
+
+        // Prevent contact number from absorbing email or vice-versa
+        if ($contactNumber !== '' && strpos($contactNumber, '@') !== false) {
+            if ($email === '') {
+                $email = $contactNumber;
+            }
+            $contactNumber = '';
+        }
+        if ($email !== '' && !strpos($email, '@') && preg_match('/^[0-9\-\+\s\(\)]+$/', $email)) {
+            if ($contactNumber === '') {
+                $contactNumber = $email;
+            }
+            $email = '';
+        }
+        $dob = trim($input['dob'] ?? ($input['birthdate'] ?? ''));
+        $gender = trim($input['gender'] ?? '');
+        $address = trim($input['address'] ?? '');
+        $guardian = trim($input['guardian'] ?? ($input['parent'] ?? ''));
+        $guardianContact = trim($input['guardianContact'] ?? ($input['guardian_contact'] ?? ''));
+        $photo = trim($input['photo'] ?? '');
+        $teacherId = isset($input['teacherId']) ? (int)$input['teacherId'] : (isset($input['teacher_id']) ? (int)$input['teacher_id'] : ($actor['role'] === 'teacher' ? $actor['userId'] : null));
+        $teacherUsername = trim($input['teacherUsername'] ?? ($input['teacher_username'] ?? ($actor['role'] === 'teacher' ? $actor['username'] : '')));
+        $teacherName = trim($input['teacherName'] ?? ($input['teacher_name'] ?? ($actor['role'] === 'teacher' ? ($actor['displayName'] ?? $actor['username']) : '')));
+
+        if ($fullName === '' || $lrn === '') {
+            jsonError('First name, last name, and LRN are required.');
+        }
+
+        if (preg_match('/[0-9]/', $fullName) || preg_match('/[0-9]/', $firstName) || preg_match('/[0-9]/', $middleName) || preg_match('/[0-9]/', $lastName)) {
+            jsonError('Student name fields cannot contain numbers. Letters and spaces only.', 422);
+        }
+
+        if (!preg_match('/^[0-9]{12}$/', $lrn)) {
+            jsonError('LRN must be a 12-digit number (digits only).', 422);
+        }
+
+        if ($teacherId > 0) {
+            $tCheck = $pdo->prepare('SELECT id, full_name, username, section_assignment, track FROM users WHERE id = ?');
+            $tCheck->execute([$teacherId]);
+            $tRow = $tCheck->fetch();
+            if ($tRow) {
+                $teacherId = (int)$tRow['id'];
+                $teacherName = $tRow['full_name'];
+                $teacherUsername = $tRow['username'];
+                // Inherit teacher section and track
+                if (!empty($tRow['section_assignment'])) {
+                    $section = $tRow['section_assignment'];
+                }
+                if (!empty($tRow['track'])) {
+                    $track = $tRow['track'];
+                }
+            } else {
+                $teacherId = null;
+            }
+        }
+
+        if ((!$teacherId || $teacherId <= 0) && $teacherUsername !== '') {
+            $tCheck2 = $pdo->prepare('SELECT id, full_name, username, section_assignment, track FROM users WHERE username = ? OR email = ? LIMIT 1');
+            $tCheck2->execute([$teacherUsername, $teacherUsername]);
+            $tRow2 = $tCheck2->fetch();
+            if ($tRow2) {
+                $teacherId = (int)$tRow2['id'];
+                $teacherName = $tRow2['full_name'];
+                $teacherUsername = $tRow2['username'];
+                if (!empty($tRow2['section_assignment'])) {
+                    $section = $tRow2['section_assignment'];
+                }
+                if (!empty($tRow2['track'])) {
+                    $track = $tRow2['track'];
+                }
+            }
+        }
+
+        $userId = null;
+        $uCheck = $pdo->prepare('SELECT id FROM users WHERE role = "student" AND (email = ? OR full_name = ?) LIMIT 1');
+        $uCheck->execute([$email, $fullName]);
+        $uRow = $uCheck->fetch();
+        if ($uRow) {
+            $userId = (int)$uRow['id'];
+        }
+
+        $syncId = trim($input['syncId'] ?? ($input['sync_id'] ?? ''));
+        $allowUpdate = !empty($input['allowUpdate']) || !empty($input['update']);
+
+        if ($syncId !== '') {
+            $syncCheck = $pdo->prepare('SELECT * FROM student_profiles WHERE sync_id = ? LIMIT 1');
+            $syncCheck->execute([$syncId]);
+            $syncExisting = $syncCheck->fetch(PDO::FETCH_ASSOC);
+            if ($syncExisting) {
+                jsonSuccess([
+                    'id' => (int)$syncExisting['id'],
+                    'fullName' => $syncExisting['full_name'],
+                    'lrn' => $syncExisting['lrn'],
+                    'email' => $syncExisting['email'],
+                    'alreadySynced' => true
+                ]);
+            }
+        }
+
+        
+        $lrnStmt = $pdo->prepare('SELECT id, full_name, teacher_id, teacher_username, created_at FROM student_profiles WHERE lrn = ? LIMIT 1');
+        $lrnStmt->execute([$lrn]);
+        $lrnRow = $lrnStmt->fetch(PDO::FETCH_ASSOC);
+        if ($lrnRow && !$allowUpdate) {
+            // Idempotency guard: if this exact student was created within the last 15 seconds, return success
+            $isSameName = strtolower(trim((string)$lrnRow['full_name'])) === strtolower(trim((string)$fullName));
+            $isVeryRecent = !empty($lrnRow['created_at']) && (abs(time() - strtotime($lrnRow['created_at'])) < 15);
+            if ($isSameName && $isVeryRecent) {
+                jsonSuccess([
+                    'id' => (int)$lrnRow['id'],
+                    'fullName' => $lrnRow['full_name'],
+                    'lrn' => $lrn,
+                    'alreadyCreated' => true
+                ]);
+            }
+
+            http_response_code(409);
+            jsonError('This LRN is already registered. Student already exists.', 409);
+        }
+
+        if ($email !== '') {
+            $emailStmt = $pdo->prepare('SELECT id, full_name, lrn FROM student_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1');
+            $emailStmt->execute([$email]);
+            $emailRow = $emailStmt->fetch(PDO::FETCH_ASSOC);
+            if ($emailRow && (!$lrnRow || (int)$emailRow['id'] !== (int)$lrnRow['id'])) {
+                http_response_code(409);
+                jsonError('This email is already registered to another student.', 409);
+            }
+        }
+
+        $nameStmt = $pdo->prepare('SELECT id, lrn FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) LIMIT 1');
+        $nameStmt->execute([$fullName]);
+        $nameRow = $nameStmt->fetch(PDO::FETCH_ASSOC);
+        if ($nameRow && (!$lrnRow || (int)$nameRow['id'] !== (int)$lrnRow['id']) && !$allowUpdate) {
+            http_response_code(409);
+            jsonError('A student with this name already exists.', 409);
+        }
+
+        $existing = $lrnRow ?: ($nameRow ?: ($emailRow ?? null));
+
+        if ($existing) {
+            $update = $pdo->prepare('
+                UPDATE student_profiles 
+                SET user_id = COALESCE(?, user_id),
+                    full_name = ?,
+                    first_name = COALESCE(NULLIF(?, ""), first_name),
+                    middle_name = COALESCE(NULLIF(?, ""), middle_name),
+                    last_name = COALESCE(NULLIF(?, ""), last_name),
+                    suffix = ?,
+                    lrn = ?,
+                    track = ?,
+                    section = COALESCE(NULLIF(?, ""), section, "A"),
+                    school_year = COALESCE(NULLIF(?, ""), school_year, "2026-2027"),
+                    company_assignment = COALESCE(NULLIF(?, ""), company_assignment),
+                    contact_number = COALESCE(NULLIF(?, ""), contact_number),
+                    email = COALESCE(NULLIF(?, ""), email),
+                    dob = COALESCE(NULLIF(?, ""), dob),
+                    gender = COALESCE(NULLIF(?, ""), gender),
+                    address = COALESCE(NULLIF(?, ""), address),
+                    guardian = COALESCE(NULLIF(?, ""), guardian),
+                    guardian_contact = COALESCE(NULLIF(?, ""), guardian_contact),
+                    photo = CASE WHEN ? = "__CLEAR__" THEN NULL ELSE COALESCE(NULLIF(?, ""), photo) END,
+                    teacher_id = COALESCE(?, teacher_id),
+                    teacher_username = COALESCE(?, teacher_username),
+                    teacher_name = COALESCE(?, teacher_name)
+                WHERE id = ?
+            ');
+            $update->execute([
+                $userId,
+                $fullName,
+                $firstName,
+                $middleName,
+                $lastName,
+                $suffix !== '' ? $suffix : null,
+                $lrn,
+                $track,
+                $section !== '' ? $section : null,
+                $schoolYear !== '' ? $schoolYear : null,
+                $companyAssignment !== '' ? $companyAssignment : null,
+                $contactNumber !== '' ? $contactNumber : null,
+                $email !== '' ? $email : null,
+                $dob !== '' ? $dob : null,
+                $gender !== '' ? $gender : null,
+                $address !== '' ? $address : null,
+                $guardian !== '' ? $guardian : null,
+                $guardianContact !== '' ? $guardianContact : null,
+                $photo,
+                $photo,
+                $teacherId ?: null,
+                $teacherUsername ?: null,
+                $teacherName ?: null,
+                (int)$existing['id']
+            ]);
+            if ($photo !== '' && $userId > 0) {
+                $newP = ($photo === '__CLEAR__') ? null : $photo;
+                try {
+                    $pdo->prepare('UPDATE users SET photo = ? WHERE id = ?')->execute([$newP, $userId]);
+                } catch (Throwable $e) {}
+            }
+            logAudit($pdo, $actor['username'], $actor['userId'], 'Updated Student Profile - ' . $fullName, 'student_profile', (int)$existing['id']);
+            jsonSuccess([
+                'id' => (int)$existing['id'],
+                'fullName' => $fullName,
+                'firstName' => $firstName,
+                'middleName' => $middleName,
+                'lastName' => $lastName,
+                'suffix' => $suffix,
+                'lrn' => $lrn,
+                'track' => $track,
+                'section' => $section,
+                'schoolYear' => $schoolYear ?: '2026-2027',
+                'companyAssignment' => $companyAssignment,
+                'email' => $email,
+                'teacherId' => $teacherId,
+                'teacherUsername' => $teacherUsername,
+                'teacherName' => $teacherName,
+                'updated' => true
+            ]);
+        }
+
+        $stmt = $pdo->prepare('
+            INSERT INTO student_profiles (
+                user_id, full_name, first_name, middle_name, last_name, suffix, lrn, track, section, school_year, company_assignment, contact_number, email,
+                dob, gender, address, guardian, guardian_contact, photo, teacher_id, teacher_username, teacher_name, sync_id, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ');
+        $stmt->execute([
+            $userId,
+            $fullName,
+            $firstName !== '' ? $firstName : null,
+            $middleName !== '' ? $middleName : null,
+            $lastName !== '' ? $lastName : null,
+            $suffix !== '' ? $suffix : null,
+            $lrn,
+            $track,
+            $section ?: 'A',
+            $schoolYear ?: '2026-2027',
+            $companyAssignment !== '' ? $companyAssignment : null,
+            $contactNumber !== '' ? $contactNumber : null,
+            $email !== '' ? $email : null,
+            $dob !== '' ? $dob : null,
+            $gender !== '' ? $gender : null,
+            $address !== '' ? $address : null,
+            $guardian !== '' ? $guardian : null,
+            $guardianContact !== '' ? $guardianContact : null,
+            ($photo !== '' && $photo !== '__CLEAR__') ? $photo : null,
+            $teacherId ?: null,
+            $teacherUsername !== '' ? $teacherUsername : null,
+            $teacherName !== '' ? $teacherName : null,
+            $syncId !== '' ? $syncId : null,
+            'active'
+        ]);
+
+        $id = (int) $pdo->lastInsertId();
+
+        if ($userId && $userId > 0 && $photo !== '') {
+            $newP = ($photo === '__CLEAR__') ? null : $photo;
+            try {
+                $pdo->prepare('UPDATE users SET photo = ? WHERE id = ?')->execute([$newP, $userId]);
+            } catch (Throwable $e) {}
+        }
+
+        if ($teacherId && $lrn !== '') {
+            try {
+                $pdo->prepare('UPDATE student_roster_imports SET is_claimed = 1 WHERE teacher_id = ? AND (lrn = ? OR full_name = ?)')
+                    ->execute([$teacherId, $lrn, $fullName]);
+            } catch (Throwable $e) {}
+        }
+
+        logAudit($pdo, $actor['username'], $actor['userId'], 'Create Student Profile - ' . $fullName, 'student_profile', $id);
+        jsonSuccess([
+            'id' => $id,
+            'userId' => $userId,
+            'username' => $candUser ?? ($uRow['username'] ?? ''),
+            'fullName' => $fullName,
+            'firstName' => $firstName,
+            'middleName' => $middleName,
+            'lastName' => $lastName,
+            'suffix' => $suffix,
+            'lrn' => $lrn,
+            'track' => $track,
+            'section' => $section,
+            'schoolYear' => $schoolYear ?: '2026-2027',
+            'companyAssignment' => $companyAssignment,
+            'email' => $email,
+            'teacherId' => $teacherId,
+            'teacherUsername' => $teacherUsername,
+            'teacherName' => $teacherName
+        ]);
+    }
+
+    if ($method === 'PATCH' || $method === 'PUT') {
+        $input = getJsonInput();
+
+        // Handle Bulk Student Deployment
+        if (!empty($input['action']) && $input['action'] === 'bulk_deploy') {
+            if (empty($input['students']) || !is_array($input['students'])) {
+                jsonError('Please select at least one student to deploy.', 400);
+            }
+            $company = trim($input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? '')));
+            if ($company === '' || $company === '__UNASSIGN__') {
+                jsonError('Host company assignment is required for bulk deployment.', 400);
+            }
+            $targetCompany = ($company === '__UNASSIGN__') ? null : $company;
+            $supervisorId = !empty($input['supervisorId']) ? (int)$input['supervisorId'] : null;
+            $supervisorName = !empty($input['supervisorName']) ? trim($input['supervisorName']) : null;
+            $monitorId = !empty($input['monitorId']) ? (int)$input['monitorId'] : null;
+            $monitorName = !empty($input['monitorName']) ? trim($input['monitorName']) : null;
+            $placementStatus = ($targetCompany === null) ? 'unassigned' : 'assigned';
+
+            // Find partner_id if partner exists with this name
+            $partnerId = null;
+            if ($targetCompany !== null) {
+                $pStmt = $pdo->prepare('SELECT id FROM partners WHERE LOWER(TRIM(company_name)) = LOWER(TRIM(?)) LIMIT 1');
+                $pStmt->execute([$targetCompany]);
+                $partnerId = $pStmt->fetchColumn() ?: null;
+            }
+
+            $deployedCount = 0;
+            $deployedList = [];
+            $pdo->beginTransaction();
+            try {
+                foreach ($input['students'] as $sItem) {
+                    $sProfileId = (int)($sItem['id'] ?? ($sItem['profileId'] ?? 0));
+                    $sFullName = trim($sItem['fullName'] ?? ($sItem['name'] ?? ''));
+                    $sLrn = trim($sItem['lrn'] ?? '');
+                    $sUserId = (int)($sItem['userId'] ?? 0);
+
+                    // Locate profile
+                    $spId = $sProfileId;
+                    if ($spId <= 0 && $sFullName !== '') {
+                        $fStmt = $pdo->prepare('SELECT id, user_id FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id ASC LIMIT 1');
+                        $fStmt->execute([$sFullName]);
+                        $fRow = $fStmt->fetch(PDO::FETCH_ASSOC);
+                        if ($fRow) {
+                            $spId = (int)$fRow['id'];
+                            if ($sUserId <= 0 && !empty($fRow['user_id'])) {
+                                $sUserId = (int)$fRow['user_id'];
+                            }
+                        }
+                    }
+                    if ($spId <= 0 && $sLrn !== '') {
+                        $lStmt = $pdo->prepare('SELECT id, user_id FROM student_profiles WHERE lrn = ? ORDER BY id ASC LIMIT 1');
+                        $lStmt->execute([$sLrn]);
+                        $lRow = $lStmt->fetch(PDO::FETCH_ASSOC);
+                        if ($lRow) {
+                            $spId = (int)$lRow['id'];
+                            if ($sUserId <= 0 && !empty($lRow['user_id'])) {
+                                $sUserId = (int)$lRow['user_id'];
+                            }
+                        }
+                    }
+
+                    if ($spId > 0) {
+                        $upStmt = $pdo->prepare('
+                            UPDATE student_profiles 
+                            SET company_assignment = ?,
+                                partner_id = COALESCE(?, partner_id),
+                                supervisor_id = ?,
+                                supervisor_name = ?,
+                                monitor_id = ?,
+                                monitor_name = ?,
+                                placement_status = ?,
+                                updated_at = NOW()
+                            WHERE id = ?
+                        ');
+                        $upStmt->execute([
+                            $targetCompany,
+                            $partnerId,
+                            $supervisorId,
+                            $supervisorName,
+                            $monitorId,
+                            $monitorName,
+                            $placementStatus,
+                            $spId
+                        ]);
+                    }
+
+                    // Also update users table if linked
+                    if ($sUserId > 0) {
+                        $pdo->prepare('UPDATE users SET company_assignment = ? WHERE id = ?')->execute([$targetCompany, $sUserId]);
+                    } elseif ($sFullName !== '') {
+                        $pdo->prepare('UPDATE users SET company_assignment = ? WHERE role = "student" AND LOWER(TRIM(full_name)) = LOWER(TRIM(?))')->execute([$targetCompany, $sFullName]);
+                    }
+
+                    $deployedCount++;
+                    $deployedList[] = ['profileId' => $spId, 'userId' => $sUserId, 'name' => $sFullName];
+                }
+
+                $pdo->commit();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $e;
+            }
+
+            try {
+                $actor = actorFromRequest($input);
+                $actorUser = $actor['username'] ?? 'teacher';
+                $actorId = isset($actor['id']) ? (int)$actor['id'] : null;
+                logAudit($pdo, $actorUser, $actorId, 'Bulk Deploy Students', 'student', null, 'success', "Deployed {$deployedCount} student(s) to {$targetCompany}");
+            } catch (Throwable $e) {}
+
+            jsonSuccess([
+                'success' => true,
+                'count' => $deployedCount,
+                'company' => $targetCompany,
+                'students' => $deployedList
+            ]);
+        }
+
+        $id = isset($input['id']) ? (int)$input['id'] : (isset($_GET['id']) ? (int)$_GET['id'] : 0);
+        $nameParts = resolvePersonNameParts($input);
+        $fullName = $nameParts['fullName'];
+        $firstName = $nameParts['firstName'];
+        $middleName = $nameParts['middleName'];
+        $lastName = $nameParts['lastName'];
+        $suffix = $nameParts['suffix'];
+        $lrn = trim($input['lrn'] ?? '');
+        $hasCompanyField = array_key_exists('companyAssignment', $input) || array_key_exists('company_assignment', $input) || array_key_exists('company', $input);
+        $rawCompany = trim($input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? '')));
+        $company = $rawCompany === '__UNASSIGN__' ? '__UNASSIGN__' : formatFormalTitleCase($rawCompany);
+        if (!empty($input['action']) && $input['action'] === 'deploy' && ($company === '' || $company === '__UNASSIGN__')) {
+            jsonError('Please select an accredited partner industry before deploying the student.', 400);
+        }
+        $track = trim($input['track'] ?? '');
+        $section = formatFormalTitleCase($input['section'] ?? '');
+        $schoolYear = trim($input['schoolYear'] ?? ($input['school_year'] ?? ''));
+        $hasContactField = array_key_exists('contactNumber', $input) || array_key_exists('contact_number', $input) || array_key_exists('contact', $input);
+        $contactNumber = trim($input['contactNumber'] ?? ($input['contact_number'] ?? ($input['contact'] ?? '')));
+        $hasEmailField = array_key_exists('email', $input);
+        $email = trim($input['email'] ?? '');
+
+        // Prevent contact number from absorbing email or vice-versa
+        if ($contactNumber !== '' && strpos($contactNumber, '@') !== false) {
+            if ($email === '') {
+                $email = $contactNumber;
+            }
+            $contactNumber = '';
+        }
+        if ($email !== '' && !strpos($email, '@') && preg_match('/^[0-9\-\+\s\(\)]+$/', $email)) {
+            if ($contactNumber === '') {
+                $contactNumber = $email;
+            }
+            $email = '';
+        }
+        $dob = trim($input['dob'] ?? ($input['birthdate'] ?? ''));
+        $gender = trim($input['gender'] ?? '');
+        $address = formatFormalTitleCase($input['address'] ?? '');
+        $guardian = formatFormalTitleCase($input['guardian'] ?? ($input['parent'] ?? ''));
+        $guardianContact = trim($input['guardianContact'] ?? ($input['guardian_contact'] ?? ''));
+        $photo = trim($input['photo'] ?? '');
+        $status = trim($input['status'] ?? '');
+        $teacherId = isset($input['teacherId']) ? (int)$input['teacherId'] : (isset($input['teacher_id']) ? (int)$input['teacher_id'] : null);
+        $teacherUsername = isset($input['teacherUsername']) ? trim($input['teacherUsername']) : (isset($input['teacher_username']) ? trim($input['teacher_username']) : null);
+        $teacherName = isset($input['teacherName']) ? formatFormalTitleCase($input['teacherName']) : (isset($input['teacher_name']) ? formatFormalTitleCase($input['teacher_name']) : null);
+
+        $sessionUser = getCurrentUserSession();
+        $actor = actorFromRequest($input);
+        $actorRole = strtolower($actor['role'] ?? '');
+        $actorUsername = trim((string)($actor['username'] ?? ''));
+        $actorId = (int)($actor['userId'] ?? 0);
+
+        if (in_array($actorRole, ['teacher', 'admin', 'adviser', 'monitor'], true) && $actorUsername !== '' && $actorUsername !== 'guest') {
+            $effectiveRole = $actorRole;
+        } else {
+            $effectiveRole = strtolower($sessionUser['role'] ?? ($actorRole ?: 'student'));
+        }
+
+        if ($effectiveRole === 'student') {
+            $authUserId = (int)($sessionUser['id'] ?? $actorId);
+            $authEmail = $sessionUser['email'] ?? '';
+            $authUsername = $sessionUser['username'] ?? $actorUsername;
+            
+            $resolvedId = 0;
+            // 1. If an ID was provided, verify ownership strictly
+            if ($id > 0) {
+                $ownerCheck = $pdo->prepare('SELECT id FROM student_profiles WHERE id = ? AND (user_id = ? OR (email != "" AND email = ?))');
+                $ownerCheck->execute([$id, $authUserId, $authEmail]);
+                $matchedId = $ownerCheck->fetchColumn();
+                if ($matchedId) {
+                    $resolvedId = (int)$matchedId;
+                } else {
+                    jsonError('Unauthorized: You cannot modify another student\'s record.', 403);
+                }
+            }
+
+            // 2. Fallback to student profile by user_id
+            if ($resolvedId <= 0 && $authUserId > 0) {
+                $st = $pdo->prepare('SELECT id FROM student_profiles WHERE user_id = ? ORDER BY id DESC LIMIT 1');
+                $st->execute([$authUserId]);
+                $matchedId = $st->fetchColumn();
+                if ($matchedId) $resolvedId = (int)$matchedId;
+            }
+
+            // 3. Fallback to email
+            if ($resolvedId <= 0 && $authEmail !== '') {
+                $st = $pdo->prepare('SELECT id FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND email = ? ORDER BY id DESC LIMIT 1');
+                $st->execute([$authEmail]);
+                $matchedId = $st->fetchColumn();
+                if ($matchedId) $resolvedId = (int)$matchedId;
+            }
+
+            if ($resolvedId > 0) {
+                $id = $resolvedId;
+            } else {
+                jsonError('Student profile not found for this account.', 404);
+            }
+
+            // Students can only update their personal contact details and photo
+            $fullName = '';
+            $lrn = '';
+            $track = '';
+            $section = '';
+            $schoolYear = '';
+            $company = '';
+            $status = '';
+            $teacherId = null;
+            $teacherUsername = null;
+            $teacherName = null;
+        }
+
+        if ($id <= 0 && $fullName === '') {
+            jsonError('Student ID or Full Name required.');
+        }
+
+        if ($id > 0) {
+            $stmt = $pdo->prepare('SELECT * FROM student_profiles WHERE id = ? OR user_id = ? ORDER BY (CASE WHEN id = ? THEN 0 ELSE 1 END) LIMIT 1');
+            $stmt->execute([$id, $id, $id]);
+        } else {
+            $stmt = $pdo->prepare('SELECT * FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR full_name = ? ORDER BY id DESC LIMIT 1');
+            $stmt->execute([$fullName, $fullName]);
+        }
+        $existing = $stmt->fetch();
+        if (!$existing && !empty($input['lrn'])) {
+            $stmt = $pdo->prepare('SELECT * FROM student_profiles WHERE lrn = ? ORDER BY id DESC LIMIT 1');
+            $stmt->execute([trim($input['lrn'])]);
+            $existing = $stmt->fetch();
+        }
+        if (!$existing) {
+            jsonError('Student profile not found.', 404);
+        }
+
+        $targetId = (int)$existing['id'];
+        $userRole = $effectiveRole;
+        if ($userRole === 'student') {
+            // Students can only update their personal contact details and photo
+            $teacherId = null;
+            $teacherUsername = null;
+            $teacherName = null;
+            $company = '';
+            $status = '';
+        } elseif ($userRole === 'teacher' || $userRole === 'adviser' || $userRole === 'monitor' || $userRole === 'coordinator') {
+            // Resolve authorized teacher identity from session or verified actor payload
+            $authTeacherId = 0;
+            $authTeacherUser = '';
+            if ($sessionUser && in_array(strtolower($sessionUser['role'] ?? ''), ['teacher', 'admin', 'adviser', 'monitor', 'coordinator'], true)) {
+                $authTeacherId = (int)($sessionUser['id'] ?? 0);
+                $authTeacherUser = trim((string)($sessionUser['username'] ?? ''));
+            }
+            if ($authTeacherId <= 0 && $actorId > 0 && in_array($actorRole, ['teacher', 'admin', 'adviser', 'monitor', 'coordinator'], true)) {
+                $authTeacherId = $actorId;
+                $authTeacherUser = $actorUsername;
+            }
+            $existingTeacherId = (int)($existing['teacher_id'] ?? 0);
+            $existingTeacherUser = trim((string)($existing['teacher_username'] ?? ''));
+
+            // In Work Immersion Industry Placement (assigning, changing or clearing partner industry, supervisor, or monitor),
+            // all verified faculty/teachers/coordinators are authorized to confirm placements across the immersion roster.
+            if (!$hasCompanyField && $existingTeacherId > 0 && $authTeacherId > 0 && $existingTeacherId !== $authTeacherId && $existingTeacherUser !== '' && $authTeacherUser !== '' && strtolower($existingTeacherUser) !== strtolower($authTeacherUser)) {
+                jsonError('You are not authorized to update another teacher\'s student.', 403);
+            }
+
+            if ($hasCompanyField && !empty($existing['teacher_id'])) {
+                // In placement mode, preserve the student's existing class adviser unless transfer_teacher is explicitly requested
+                if (empty($input['transfer_teacher']) && empty($input['transferTeacher'])) {
+                    $teacherId = (int)$existing['teacher_id'];
+                    $teacherUsername = $existing['teacher_username'];
+                    $teacherName = $existing['teacher_name'];
+                }
+            }
+
+            // A teacher assigned to a section/strand cannot modify student's strand or section
+            $track = '';
+            $section = '';
+        }
+
+        $partnerIdToSet = $existing['partner_id'] ?? null;
+        $placementStatusToSet = $existing['placement_status'] ?? ($existing['company_assignment'] ? 'assigned' : 'unassigned');
+
+        // VALIDATION: Industry Assignment
+        if ($company !== '' && $company !== '__UNASSIGN__' && $company !== ($existing['company_assignment'] ?? '')) {
+            // 1. Validate that the partner industry exists and is active with valid MOA
+            $partnerRecord = null;
+            try {
+                $pStmt = $pdo->prepare('SELECT id, company_name, slots_available, compatible_strands, is_active, moa_status, expiration_date FROM partners WHERE LOWER(TRIM(company_name)) = LOWER(TRIM(?)) LIMIT 1');
+                $pStmt->execute([$company]);
+                $partnerRecord = $pStmt->fetch(PDO::FETCH_ASSOC);
+            } catch (Throwable $pe) {
+                $pStmt = $pdo->prepare('SELECT id, company_name, slots_available, is_active, moa_status, expiration_date FROM partners WHERE LOWER(TRIM(company_name)) = LOWER(TRIM(?)) LIMIT 1');
+                $pStmt->execute([$company]);
+                $partnerRecord = $pStmt->fetch(PDO::FETCH_ASSOC);
+            }
+            if (!$partnerRecord) {
+                jsonError("Partner industry '{$company}' does not exist in official verified school partner records.", 400);
+            }
+            $moaStatus = strtolower(trim($partnerRecord['moa_status'] ?? ''));
+            $isDateExpired = !empty($partnerRecord['expiration_date']) && strtotime($partnerRecord['expiration_date']) < strtotime(date('Y-m-d'));
+            if (empty($partnerRecord['is_active']) || $moaStatus === 'expired' || $moaStatus !== 'active' || $isDateExpired) {
+                jsonError("Cannot deploy student to '{$company}': The Memorandum of Agreement (MOA) is expired or inactive. Deployment is blocked.", 400);
+            }
+
+            // 2. Validate Partner Capacity Limit
+            $pId = (int)$partnerRecord['id'];
+            $maxSlots = (int)$partnerRecord['slots_available'];
+            $occStmt = $pdo->prepare('SELECT COUNT(*) FROM student_profiles WHERE (partner_id = ? OR LOWER(TRIM(company_assignment)) = LOWER(TRIM(?))) AND id != ? AND status = "active"');
+            $occStmt->execute([$pId, $partnerRecord['company_name'], $targetId]);
+            $currentTaken = (int)$occStmt->fetchColumn();
+
+            $overrideCapacity = !empty($input['override_capacity']) || !empty($input['overrideCapacity']);
+            if ($maxSlots > 0 && $currentTaken >= $maxSlots && !$overrideCapacity) {
+                jsonError("Cannot assign student: {$partnerRecord['company_name']} has reached its maximum capacity limit of {$maxSlots} students ({$currentTaken}/{$maxSlots} filled).", 400);
+            }
+
+            // 3. Validate Required Documents Before Assignment
+            $bypassDocs = !empty($input['bypass_doc_validation']) || !empty($input['bypassDocValidation']);
+            if (!$bypassDocs && $userRole !== 'admin') {
+                $filesStmt = $pdo->prepare('
+                    SELECT COUNT(*) FROM files 
+                    WHERE (student_id = ? OR user_id = ? OR user_id = ?) 
+                      AND status = "approved"
+                ');
+                $filesStmt->execute([$targetId, $existing['user_id'], $existing['email']]);
+                $approvedCount = (int)$filesStmt->fetchColumn();
+                
+                if ($approvedCount < 3) {
+                    jsonError("Cannot assign student to host industry: Student has not fulfilled mandatory pre-immersion clearance documents (only {$approvedCount} documents approved). All requirements must be validated prior to industry placement.", 400);
+                }
+            }
+
+            $partnerIdToSet = $pId;
+            $company = $partnerRecord['company_name'];
+            $placementStatusToSet = 'assigned';
+        } elseif ($company === '__UNASSIGN__' || $company === 'NONE') {
+            $company = null;
+            $partnerIdToSet = null;
+            $placementStatusToSet = 'unassigned';
+        }
+
+        $hasSupervisorField = array_key_exists('supervisor_id', $input) || array_key_exists('supervisorId', $input) || array_key_exists('supervisorName', $input) || array_key_exists('supervisor_name', $input);
+        $supervisorId = isset($input['supervisorId']) ? (int)$input['supervisorId'] : (isset($input['supervisor_id']) ? (int)$input['supervisor_id'] : null);
+        if ($supervisorId <= 0) $supervisorId = null;
+        $supervisorUsername = trim($input['supervisorUsername'] ?? ($input['supervisor_username'] ?? ''));
+        $supervisorName = trim($input['supervisorName'] ?? ($input['supervisor_name'] ?? ''));
+
+        if ($supervisorId && (empty($supervisorUsername) || empty($supervisorName))) {
+            try {
+                $supUStmt = $pdo->prepare('SELECT id, username, full_name FROM users WHERE id = ? LIMIT 1');
+                $supUStmt->execute([$supervisorId]);
+                $supURow = $supUStmt->fetch(PDO::FETCH_ASSOC);
+                if ($supURow) {
+                    if (empty($supervisorUsername)) $supervisorUsername = $supURow['username'];
+                    if (empty($supervisorName)) $supervisorName = $supURow['full_name'];
+                }
+            } catch (Throwable $e) {}
+        }
+
+        if ($company === null) {
+            $supervisorId = null;
+            $supervisorUsername = null;
+            $supervisorName = null;
+            $hasSupervisorField = true;
+        }
+
+        $hasMonitorField = array_key_exists('monitor_id', $input) || array_key_exists('monitorId', $input) || array_key_exists('monitorName', $input) || array_key_exists('monitor_name', $input) || array_key_exists('teacherMonitor', $input);
+        $monitorId = isset($input['monitorId']) ? (int)$input['monitorId'] : (isset($input['monitor_id']) ? (int)$input['monitor_id'] : null);
+        if ($monitorId <= 0) $monitorId = null;
+        $monitorUsername = trim($input['monitorUsername'] ?? ($input['monitor_username'] ?? ''));
+        $monitorName = trim($input['monitorName'] ?? ($input['monitor_name'] ?? ''));
+
+        if ($monitorId && (empty($monitorUsername) || empty($monitorName))) {
+            try {
+                $monUStmt = $pdo->prepare('SELECT id, username, full_name FROM users WHERE id = ? LIMIT 1');
+                $monUStmt->execute([$monitorId]);
+                $monURow = $monUStmt->fetch(PDO::FETCH_ASSOC);
+                if ($monURow) {
+                    if (empty($monitorUsername)) $monitorUsername = $monURow['username'];
+                    if (empty($monitorName)) $monitorName = $monURow['full_name'];
+                }
+            } catch (Throwable $e) {}
+        }
+
+        $upd = $pdo->prepare('
+            UPDATE student_profiles 
+            SET full_name = COALESCE(NULLIF(?, ""), full_name),
+                first_name = COALESCE(NULLIF(?, ""), first_name),
+                middle_name = COALESCE(NULLIF(?, ""), middle_name),
+                last_name = COALESCE(NULLIF(?, ""), last_name),
+                suffix = COALESCE(NULLIF(?, ""), suffix),
+                lrn = COALESCE(NULLIF(?, ""), lrn),
+                company_assignment = CASE WHEN ? = "__UNASSIGN__" OR ? IS NULL THEN NULL ELSE COALESCE(NULLIF(?, ""), company_assignment) END,
+                partner_id = ?,
+                placement_status = ?,
+                supervisor_id = CASE WHEN ? = 1 THEN ? ELSE supervisor_id END,
+                supervisor_username = CASE WHEN ? = 1 THEN ? ELSE supervisor_username END,
+                supervisor_name = CASE WHEN ? = 1 THEN ? ELSE supervisor_name END,
+                monitor_id = CASE WHEN ? = 1 THEN ? ELSE monitor_id END,
+                monitor_username = CASE WHEN ? = 1 THEN ? ELSE monitor_username END,
+                monitor_name = CASE WHEN ? = 1 THEN ? ELSE monitor_name END,
+                track = COALESCE(NULLIF(?, ""), track),
+                strand = COALESCE(NULLIF(?, ""), strand),
+                section = COALESCE(NULLIF(?, ""), section),
+                school_year = COALESCE(NULLIF(?, ""), school_year),
+                contact_number = CASE WHEN ? = 1 THEN ? ELSE COALESCE(NULLIF(?, ""), contact_number) END,
+                email = CASE WHEN ? = 1 THEN ? ELSE COALESCE(NULLIF(?, ""), email) END,
+                dob = COALESCE(NULLIF(?, ""), dob),
+                gender = COALESCE(NULLIF(?, ""), gender),
+                address = COALESCE(NULLIF(?, ""), address),
+                guardian = COALESCE(NULLIF(?, ""), guardian),
+                guardian_contact = COALESCE(NULLIF(?, ""), guardian_contact),
+                photo = CASE WHEN ? = "__CLEAR__" THEN NULL ELSE COALESCE(NULLIF(?, ""), photo) END,
+                status = COALESCE(NULLIF(?, ""), status),
+                teacher_id = COALESCE(?, teacher_id),
+                teacher_username = COALESCE(?, teacher_username),
+                teacher_name = COALESCE(?, teacher_name)
+            WHERE id = ?
+        ');
+        $upd->execute([
+            $fullName,
+            $firstName,
+            $middleName,
+            $lastName,
+            $suffix,
+            $lrn,
+            $company,
+            $company,
+            $company,
+            $partnerIdToSet,
+            $placementStatusToSet,
+            $hasSupervisorField ? 1 : 0,
+            $supervisorId,
+            $hasSupervisorField ? 1 : 0,
+            $supervisorUsername ?: null,
+            $hasSupervisorField ? 1 : 0,
+            $supervisorName ?: null,
+            $hasMonitorField ? 1 : 0,
+            $monitorId,
+            $hasMonitorField ? 1 : 0,
+            $monitorUsername ?: null,
+            $hasMonitorField ? 1 : 0,
+            $monitorName ?: null,
+            $track,
+            $track,
+            $section,
+            $schoolYear,
+            $hasContactField ? 1 : 0,
+            $contactNumber,
+            $contactNumber,
+            $hasEmailField ? 1 : 0,
+            $email,
+            $email,
+            $dob,
+            $gender,
+            $address,
+            $guardian,
+            $guardianContact,
+            $photo,
+            $photo,
+            $status,
+            $teacherId,
+            $teacherUsername,
+            $teacherName,
+            $targetId
+        ]);
+
+        if ($company !== null && !empty($company)) {
+            try {
+                $saCheck = $pdo->prepare('SELECT id FROM student_assignments WHERE student_id = ? ORDER BY id DESC LIMIT 1');
+                $saCheck->execute([$targetId]);
+                $existingSaId = $saCheck->fetchColumn();
+                if ($existingSaId) {
+                    $saUpd = $pdo->prepare('UPDATE student_assignments SET partner_id = ?, partner_name = ?, supervisor_id = ?, supervisor_username = ?, supervisor_name = ?, monitor_id = ?, monitor_username = ?, status = "assigned", updated_at = NOW() WHERE id = ?');
+                    $saUpd->execute([$partnerIdToSet, $company, $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername, $existingSaId]);
+                } else {
+                    $saIns = $pdo->prepare('INSERT INTO student_assignments (student_id, student_name, partner_id, partner_name, coordinator_id, coordinator_name, supervisor_id, supervisor_username, supervisor_name, monitor_id, monitor_username, status, assigned_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "assigned", CURDATE())');
+                    $saIns->execute([$targetId, $fullName ?: ($existing['full_name'] ?? 'Student'), $partnerIdToSet, $company, $teacherId ?: null, $teacherName ?: 'Coordinator', $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername]);
+                }
+            } catch (Throwable $e) {}
+        } elseif ($company === null && $hasCompanyField) {
+            try {
+                $saUpd = $pdo->prepare('UPDATE student_assignments SET status = "withdrawn", supervisor_id = NULL, supervisor_username = NULL, supervisor_name = NULL, updated_at = NOW() WHERE student_id = ? AND status IN ("assigned","active")');
+                $saUpd->execute([$targetId]);
+            } catch (Throwable $e) {}
+        }
+
+        $linkedUserId = (int)($existing['user_id'] ?? 0);
+        if ($linkedUserId <= 0) {
+            $targetUserStmt = $pdo->prepare('SELECT id FROM users WHERE role = "student" AND ((email = ? AND email != "") OR LOWER(TRIM(full_name)) = LOWER(TRIM(?))) LIMIT 1');
+            $targetUserStmt->execute([$existing['email'] ?? '', $existing['full_name'] ?? '']);
+            $foundUid = $targetUserStmt->fetchColumn();
+            if ($foundUid) {
+                $linkedUserId = (int)$foundUid;
+                $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$linkedUserId, $targetId]);
+            }
+        }
+        if ($linkedUserId > 0) {
+            try {
+                if ($fullName !== '') {
+                    $pdo->prepare('UPDATE users SET full_name = ? WHERE id = ? AND role = "student"')->execute([$fullName, $linkedUserId]);
+                }
+                if ($email !== '') {
+                    $pdo->prepare('UPDATE users SET email = ? WHERE id = ? AND role = "student"')->execute([$email, $linkedUserId]);
+                }
+                if ($hasCompanyField) {
+                    $pdo->prepare('UPDATE users SET company_assignment = ? WHERE id = ? AND role = "student"')->execute([$company, $linkedUserId]);
+                }
+                if ($track !== '') {
+                    $pdo->prepare('UPDATE users SET track = ? WHERE id = ? AND role = "student"')->execute([$track, $linkedUserId]);
+                }
+                if ($section !== '') {
+                    $pdo->prepare('UPDATE users SET section_assignment = ? WHERE id = ? AND role = "student"')->execute([$section, $linkedUserId]);
+                }
+            } catch (Throwable $e) {}
+        }
+        if ($hasCompanyField && $linkedUserId <= 0) {
+            try {
+                if ($email !== '') {
+                    $pdo->prepare('UPDATE users SET company_assignment = ? WHERE role = "student" AND email = ?')->execute([$company, $email]);
+                }
+            } catch (Throwable $e) {}
+        }
+
+        if ($photo !== '') {
+            $newPhotoVal = ($photo === '__CLEAR__') ? null : $photo;
+            // 1. Always update this specific profile
+            try {
+                $pdo->prepare('UPDATE student_profiles SET photo = ? WHERE id = ?')->execute([$newPhotoVal, $targetId]);
+            } catch (Throwable $e) {}
+
+            // 2. Update users table ONLY for this specific linked student user
+            if ($linkedUserId > 0) {
+                try {
+                    $pdo->prepare('UPDATE users SET photo = ? WHERE id = ? AND role = "student"')->execute([$newPhotoVal, $linkedUserId]);
+                } catch (Throwable $e) {}
+            }
+
+            if (isset($_SESSION['user']) && (int)($_SESSION['user']['id'] ?? 0) === $linkedUserId) {
+                $_SESSION['user']['photo'] = $newPhotoVal;
+            }
+        }
+
+        jsonSuccess(['id' => $targetId, 'updated' => true]);
+    }
+
+    if ($method === 'DELETE') {
+        $actor = requireAuth(['teacher', 'admin']);
+        $actorRole = strtolower($actor['role'] ?? '');
+        if ($actorRole === 'student') {
+            jsonError('Students are not authorized to delete profiles.', 403);
+        }
+
+        $input = getJsonInput();
+        $batchStudents = [];
+        if (isset($input['students']) && is_array($input['students'])) {
+            $batchStudents = $input['students'];
+        } elseif (isset($input['items']) && is_array($input['items'])) {
+            $batchStudents = $input['items'];
+        }
+
+        $deleteSingleStudent = function(array $item) use ($pdo): array {
+            return deleteStudentAccountCascade($pdo, [
+                'profileId' => (int)($item['profileId'] ?? ($item['profile_id'] ?? ($item['id'] ?? 0))),
+                'id'        => (int)($item['id'] ?? ($item['profileId'] ?? ($item['profile_id'] ?? 0))),
+                'userId'    => (int)($item['userId'] ?? ($item['user_id'] ?? 0)),
+                'username'  => trim((string)($item['username'] ?? '')),
+                'email'     => trim((string)($item['email'] ?? '')),
+                'fullName'  => trim((string)($item['name'] ?? ($item['fullName'] ?? ($item['full_name'] ?? '')))),
+                'lrn'       => trim((string)($item['lrn'] ?? '')),
+            ]);
+        };
+
+        if (!empty($batchStudents)) {
+            $deletedCount = 0;
+            $deletedItems = [];
+            $pdo->beginTransaction();
+            try {
+                foreach ($batchStudents as $item) {
+                    if (!is_array($item)) continue;
+                    $sId = (int)($item['id'] ?? ($item['profileId'] ?? ($item['profile_id'] ?? 0)));
+                    $sUserId = (int)($item['userId'] ?? ($item['user_id'] ?? 0));
+                    $sUsername = trim((string)($item['username'] ?? ''));
+                    $sName = trim((string)($item['name'] ?? ($item['fullName'] ?? ($item['full_name'] ?? ''))));
+                    $sLrn = trim((string)($item['lrn'] ?? ''));
+                    $sEmail = trim((string)($item['email'] ?? ''));
+                    if ($sId > 0 || $sUserId > 0 || $sUsername !== '' || $sName !== '' || $sLrn !== '' || $sEmail !== '') {
+                        $deletedItems[] = $deleteSingleStudent($item);
+                        $deletedCount++;
+                    }
+                }
+                $pdo->commit();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $e;
+            }
+
+            try {
+                $actorUser = $actor['username'] ?? 'teacher';
+                $actorId = isset($actor['id']) ? (int)$actor['id'] : null;
+                logAudit($pdo, $actorUser, $actorId, 'Bulk Delete Student Accounts', 'student', null, 'success', "Deleted {$deletedCount} student account(s)");
+            } catch (Throwable $e) {}
+
+            jsonSuccess(['deleted' => true, 'batch' => true, 'count' => $deletedCount, 'items' => $deletedItems]);
+        }
+
+        $id = isset($_GET['id']) ? (int)$_GET['id'] : (int)($input['id'] ?? ($input['profileId'] ?? ($input['profile_id'] ?? 0)));
+        $userId = isset($_GET['userId']) ? (int)$_GET['userId'] : (int)($input['userId'] ?? ($input['user_id'] ?? 0));
+        $username = trim((string)($_GET['username'] ?? ($input['username'] ?? '')));
+        $name = trim((string)($_GET['name'] ?? ($_GET['fullName'] ?? ($_GET['full_name'] ?? ($input['name'] ?? ($input['fullName'] ?? ($input['full_name'] ?? '')))))));
+        $lrn = trim((string)($_GET['lrn'] ?? ($input['lrn'] ?? '')));
+        $email = trim((string)($_GET['email'] ?? ($input['email'] ?? '')));
+
+        if ($id <= 0 && $userId <= 0 && $username === '' && $name === '' && $lrn === '' && $email === '') {
+            jsonError('Invalid student identifier. Provide ID, Username, Full Name, LRN, or Email.');
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $result = $deleteSingleStudent([
+                'id' => $id,
+                'profileId' => $id,
+                'userId' => $userId,
+                'username' => $username,
+                'name' => $name,
+                'fullName' => $name,
+                'lrn' => $lrn,
+                'email' => $email,
+            ]);
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+
+        $primaryId = $result['profileId'] ?: ($result['userId'] ?: $id);
+        jsonSuccess(['deleted' => true, 'id' => $primaryId, 'name' => $result['name'], 'details' => $result]);
+    }
+
+    jsonError('Method not allowed.', 405);
+} catch (PDOException $e) {
+    if (str_contains($e->getMessage(), 'Unknown database') || str_contains($e->getMessage(), "doesn't exist")) {
+        jsonError('Database not set up. Open api/setup.php in your browser first.', 503);
+    }
+    jsonError('Database error: ' . $e->getMessage(), 500);
+} catch (Throwable $e) {
+    jsonError($e->getMessage(), 500);
+}

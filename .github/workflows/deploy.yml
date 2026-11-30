@@ -1,0 +1,38 @@
+name: Deploy API to public_html/api
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Upload API via FTP
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout API repository
+        uses: actions/checkout@v4
+
+      - name: Deploy API files to server
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          protocol: ${{ vars.FTP_PROTOCOL || 'ftps' }}
+          security: loose
+          port: ${{ vars.FTP_PORT || '21' }}
+          server-dir: ${{ vars.FTP_TARGET_DIR || './api/' }}
+          exclude: |
+            **/.git*
+            **/.git/**
+            **/.github/**
+            config/.env.php
+            config/mail.json
+            uploads/*/**
+            storage/supervisor_ids/*
+            **/__pycache__/**
+            **/*.pyc

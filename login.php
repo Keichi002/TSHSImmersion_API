@@ -1,0 +1,169 @@
+<?php
+
+require_once __DIR__ . '/config/database.php';
+require_once __DIR__ . '/helpers.php';
+
+setCorsHeaders('GET, POST, OPTIONS');
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit;
+}
+
+startSessionIfNeeded();
+
+try {
+    $method = $_SERVER['REQUEST_METHOD'];
+
+    if ($method !== 'POST') {
+        jsonError('Method not allowed.', 405);
+    }
+
+    $input = getJsonInput();
+    $rawUsername = trim($input['username'] ?? ($input['accountIdentifier'] ?? ($input['account_identifier'] ?? '')));
+    $pin = trim($input['pin'] ?? ($input['password'] ?? ''));
+
+    if (checkLoginRateLimit($rawUsername)) {
+        jsonError('Too many login attempts. Please wait 5 minutes before trying again.', 429);
+    }
+
+    if ($rawUsername === '' || $pin === '') {
+        jsonError('Username/Email and PIN are required.');
+    }
+
+    $pdo = getConnection();
+
+    $stmt = $pdo->prepare('
+        SELECT * FROM users 
+        WHERE (username = ? OR email = ?) 
+          AND status = "active"
+        LIMIT 1
+    ');
+    $stmt->execute([$rawUsername, $rawUsername]);
+    $row = $stmt->fetch();
+
+    if (!$row) {
+        
+        $stStmt = $pdo->prepare('SELECT id, full_name, email, lrn FROM student_profiles WHERE email = ? OR lrn = ? LIMIT 1');
+        $stStmt->execute([$rawUsername, $rawUsername]);
+        $stRow = $stStmt->fetch();
+        if ($stRow && !empty($stRow['email'])) {
+            $uStmt = $pdo->prepare('SELECT * FROM users WHERE role = "student" AND email = ? AND status = "active" LIMIT 1');
+            $uStmt->execute([$stRow['email']]);
+            $row = $uStmt->fetch();
+        }
+    }
+
+    if (!$row) {
+        $inactStmt = $pdo->prepare('SELECT id, status FROM users WHERE (username = ? OR email = ?) LIMIT 1');
+        $inactStmt->execute([$rawUsername, $rawUsername]);
+        $inactRow = $inactStmt->fetch();
+        if ($inactRow) {
+            $inactStatus = ucfirst($inactRow['status'] ?? 'Disabled');
+            logAudit($pdo, $rawUsername, (int)$inactRow['id'], 'Login Blocked - Deactivated', 'auth', null, 'failed', "Account is {$inactStatus}");
+            jsonError("This account is currently {$inactStatus}. Access is disabled. Please contact your school administrator.", 403);
+        }
+
+        recordFailedLoginAttempt($rawUsername);
+        logAudit($pdo, $rawUsername, null, 'Login Attempt', 'auth', null, 'failed', 'User not found');
+        jsonError('Invalid login credentials.');
+    }
+
+    $username = $row['username'];
+
+    $isPinValid = password_verify($pin, $row['pin_hash']);
+
+    if (!$isPinValid) {
+        recordFailedLoginAttempt($rawUsername);
+        if ($username !== $rawUsername) {
+            recordFailedLoginAttempt($username);
+        }
+        logAudit($pdo, $username, (int) $row['id'], 'Login Attempt', 'auth', null, 'failed', 'Invalid PIN or password');
+        jsonError('Invalid login credentials.');
+    }
+
+    clearLoginAttempts($rawUsername);
+    if ($username !== $rawUsername) {
+        clearLoginAttempts($username);
+    }
+
+    $sessionData = mapUserRow($row);
+
+    if (strtolower($row['role']) === 'student') {
+        try {
+            $userId = (int)$row['id'];
+            $spRow = null;
+            if ($userId > 0) {
+                $spStmt = $pdo->prepare('SELECT * FROM student_profiles WHERE user_id = ? ORDER BY id DESC LIMIT 1');
+                $spStmt->execute([$userId]);
+                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC);
+            }
+            if (!$spRow && !empty($row['email'])) {
+                $spStmt = $pdo->prepare('SELECT * FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND LOWER(email) = LOWER(?) ORDER BY id DESC LIMIT 1');
+                $spStmt->execute([$row['email']]);
+                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC);
+                if ($spRow && $userId > 0) {
+                    $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$userId, $spRow['id']]);
+                    $spRow['user_id'] = $userId;
+                }
+            }
+            if (!$spRow && !empty($row['full_name'])) {
+                $spStmt = $pdo->prepare('SELECT * FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
+                $spStmt->execute([$row['full_name']]);
+                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC);
+                if ($spRow && $userId > 0) {
+                    $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$userId, $spRow['id']]);
+                    $spRow['user_id'] = $userId;
+                }
+            }
+            if ($spRow) {
+                $sessionData['studentProfileId']  = (int)$spRow['id'];
+                $sessionData['lrn']               = $spRow['lrn'] ?? null;
+                $sessionData['track']             = $spRow['track'] ?? null;
+                $sessionData['section']           = $spRow['section'] ?? null;
+                $sessionData['schoolYear']        = $spRow['school_year'] ?? null;
+                $assignedComp = trim($spRow['company_assignment'] ?? ($sessionData['companyAssignment'] ?? ''));
+                $hasComp = ($assignedComp !== '' && !in_array(strtolower($assignedComp), ['not assigned', 'unassigned', 'none', 'null'], true));
+                $sessionData['companyAssignment'] = $hasComp ? $assignedComp : null;
+                $sessionData['company']           = $hasComp ? $assignedComp : null;
+                $sessionData['placement_status']  = $hasComp ? 'assigned' : 'unassigned';
+                $sessionData['placementStatus']   = $hasComp ? 'assigned' : 'unassigned';
+                $sessionData['contactNumber']     = $spRow['contact_number'] ?? ($sessionData['contactNumber'] ?? null);
+                $sessionData['contact']           = $spRow['contact_number'] ?? ($sessionData['contact'] ?? null);
+                $sessionData['dob']               = $spRow['dob'] ?? null;
+                $sessionData['gender']            = $spRow['gender'] ?? null;
+                $sessionData['address']           = $spRow['address'] ?? null;
+                $sessionData['guardian']          = $spRow['guardian'] ?? null;
+                $sessionData['guardianContact']   = $spRow['guardian_contact'] ?? null;
+                $sessionData['teacherId']         = $spRow['teacher_id'] ?? null;
+                $sessionData['teacherUsername']   = $spRow['teacher_username'] ?? null;
+                $sessionData['teacherName']       = $spRow['teacher_name'] ?? null;
+                $sessionData['coordinator']       = $spRow['teacher_name'] ?? null;
+                $sessionData['teacherAdviser']    = $spRow['teacher_name'] ?? null;
+                $sessionData['photo']             = !empty($spRow['photo']) ? $spRow['photo'] : (!empty($row['photo']) ? $row['photo'] : (!empty($spRow['face_photo']) ? $spRow['face_photo'] : null));
+                $sessionData['face_photo']        = !empty($spRow['face_photo']) ? $spRow['face_photo'] : null;
+                $sessionData['facePhoto']         = !empty($spRow['face_photo']) ? $spRow['face_photo'] : null;
+
+                if (empty($spRow['user_id'])) {
+                    $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$userId, $spRow['id']]);
+                }
+            }
+        } catch (Throwable $e) {
+            
+        }
+    }
+
+    $_SESSION['user'] = $sessionData;
+
+    logAudit($pdo, $username, (int) $row['id'], 'Login', 'auth', null, 'success');
+
+    jsonSuccess($sessionData);
+
+} catch (PDOException $e) {
+    if (str_contains($e->getMessage(), 'Unknown database') || str_contains($e->getMessage(), "doesn't exist")) {
+        jsonError('Database not set up. Open api/setup.php in your browser first.', 503);
+    }
+    jsonError('Database error: ' . $e->getMessage(), 500);
+} catch (Throwable $e) {
+    jsonError($e->getMessage(), 500);
+}
