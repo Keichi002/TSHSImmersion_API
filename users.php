@@ -675,8 +675,8 @@ try {
             $pinMode = strtolower(trim((string)($input['pinMode'] ?? 'auto')));
             $defaultPin = trim((string)($input['defaultPin'] ?? ''));
 
-            if ($pinMode === 'custom' && !preg_match('/^[0-9]{4}$/', $defaultPin)) {
-                jsonError('Custom default PIN must be exactly 4 digits.', 422);
+            if ($pinMode === 'custom' && strlen($defaultPin) < 4) {
+                jsonError('Custom default password / PIN must be at least 4 characters.', 422);
             }
 
             $reqTeacherId = isset($input['teacherId']) ? (int)$input['teacherId'] : (isset($input['teacher_id']) ? (int)$input['teacher_id'] : 0);
@@ -1042,8 +1042,8 @@ try {
         if (!in_array($role, VALID_ROLES, true)) {
             jsonError('Invalid role. Allowed: admin, teacher, student, supervisor.');
         }
-        if (!preg_match('/^[0-9]{4}$/', $pin)) {
-            jsonError('PIN must be exactly 4 digits.');
+        if (strlen($pin) < 4) {
+            jsonError('Password / PIN must be at least 4 characters.');
         }
         if (!in_array($status, VALID_STATUSES, true)) {
             jsonError('Invalid status.');
@@ -1465,8 +1465,8 @@ try {
         if (!in_array($status, VALID_STATUSES, true)) {
             jsonError('Invalid status.');
         }
-        if ($pin !== '' && !preg_match('/^[0-9]{4}$/', $pin)) {
-            jsonError('PIN must be exactly 4 digits.');
+        if ($pin !== '' && strlen($pin) < 4) {
+            jsonError('Password / PIN must be at least 4 characters.');
         }
 
         if (isset($input['currentPin']) && $input['currentPin'] !== '') {
