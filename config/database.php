@@ -8,15 +8,36 @@ if (file_exists($_envFile)) {
     require_once $_envFile;
 }
 
-// Database connection constants (override in .env.php for production deployment)
-if (!defined('DB_HOST')) define('DB_HOST', 'localhost');
-if (!defined('DB_NAME')) define('DB_NAME', 'tshs_portal');
-if (!defined('DB_USER')) define('DB_USER', 'root');
-if (!defined('DB_PASS')) define('DB_PASS', '');
+// Database connection constants (override in .env.php or environment variables)
+function _envOrDefault(array $keys, string $default = ''): string
+{
+    foreach ($keys as $k) {
+        $v = getenv($k);
+        if ($v !== false && $v !== '') {
+            return (string)$v;
+        }
+    }
+    return $default;
+}
 
-// CORS origin — falls back to production frontend domain if .env.php not loaded
+if (!defined('DB_HOST')) define('DB_HOST', _envOrDefault(['DB_HOST', 'MYSQLHOST'], 'localhost'));
+if (!defined('DB_PORT')) define('DB_PORT', _envOrDefault(['DB_PORT', 'MYSQLPORT'], '3306'));
+if (!defined('DB_NAME')) define('DB_NAME', _envOrDefault(['DB_NAME', 'MYSQLDATABASE'], 'tshs_portal'));
+if (!defined('DB_USER')) define('DB_USER', _envOrDefault(['DB_USER', 'MYSQLUSER'], 'root'));
+if (!defined('DB_PASS')) define('DB_PASS', _envOrDefault(['DB_PASS', 'MYSQLPASSWORD'], ''));
+
+if (!defined('SETUP_TOKEN')) {
+    $envSetupToken = _envOrDefault(['SETUP_TOKEN'], '');
+    if ($envSetupToken !== '') define('SETUP_TOKEN', $envSetupToken);
+}
+if (!defined('PORTAL_URL')) {
+    $envPortalUrl = _envOrDefault(['PORTAL_URL'], '');
+    if ($envPortalUrl !== '') define('PORTAL_URL', $envPortalUrl);
+}
+
+// CORS origin — falls back to production frontend domain if .env.php / env not set
 if (!defined('CORS_ORIGIN')) {
-    define('CORS_ORIGIN', 'https://tshsimmersion.site,https://www.tshsimmersion.site');
+    define('CORS_ORIGIN', _envOrDefault(['CORS_ORIGIN'], 'https://tshsimmersion.site,https://www.tshsimmersion.site'));
 }
 
 function apiBaseDir(): string
@@ -215,7 +236,8 @@ function getConnection(): PDO
     static $pdo = null;
 
     if ($pdo === null) {
-        $dsn = 'mysql:host=' . DB_HOST . ';dbname=' . DB_NAME . ';charset=utf8mb4';
+        $port = defined('DB_PORT') && DB_PORT !== '' ? ';port=' . DB_PORT : '';
+        $dsn = 'mysql:host=' . DB_HOST . $port . ';dbname=' . DB_NAME . ';charset=utf8mb4';
         $pdo = new PDO($dsn, DB_USER, DB_PASS, [
             PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,

@@ -8,6 +8,7 @@
 
 // Database Credentials (uncomment and set for production deployment)
 // define('DB_HOST', 'localhost');
+// define('DB_PORT', '3306');
 // define('DB_NAME', 'tshs_portal');
 // define('DB_USER', 'root');
 // define('DB_PASS', '');

@@ -38,8 +38,9 @@ function seedDatabase(PDO $pdo): void
 }
 
 try {
+    $port = defined('DB_PORT') && DB_PORT !== '' ? ';port=' . DB_PORT : '';
     $pdo = new PDO(
-        'mysql:host=' . DB_HOST . ';charset=utf8mb4',
+        'mysql:host=' . DB_HOST . $port . ';charset=utf8mb4',
         DB_USER,
         DB_PASS,
         [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
