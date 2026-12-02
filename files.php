@@ -3,6 +3,10 @@
 require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/helpers.php';
 
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && trim((string)($_GET['action'] ?? '')) === 'download') {
+    streamAuthorizedStudentFile();
+}
+
 setCorsHeaders();
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {

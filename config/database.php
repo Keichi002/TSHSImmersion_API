@@ -269,7 +269,7 @@ function mapFileRow(array $row): array
         'status'         => $row['status'],
         'remarks'        => $row['remarks'] ?? null,
         'uploadedAt'     => $row['uploaded_at'],
-        'fileUrl'        => 'api/download.php?id=' . $row['id'],
+        'fileUrl'        => 'api/files.php?action=download&id=' . $row['id'],
     ];
 }
 
