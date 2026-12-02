@@ -67,8 +67,18 @@ try {
             $isTeacherScope = in_array($callerRole, ['teacher', 'adviser', 'monitor', 'coordinator', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor'], true);
             if ($isTeacherScope && ($adviserSection === '' || $callerId <= 0) && ($callerId > 0 || $callerUser !== '')) {
                 try {
-                    $uSecStmt = $pdo->prepare('SELECT id, section_assignment FROM users WHERE (? > 0 AND id = ?) OR (? != "" AND LOWER(TRIM(username)) = LOWER(TRIM(?))) LIMIT 1');
-                    $uSecStmt->execute([$callerId, $callerId, $callerUser, $callerUser]);
+                    $uClauses = [];
+                    $uParams  = [];
+                    if ($callerId > 0) {
+                        $uClauses[] = 'id = ?';
+                        $uParams[]  = $callerId;
+                    }
+                    if ($callerUser !== '') {
+                        $uClauses[] = 'LOWER(TRIM(username)) = LOWER(TRIM(?))';
+                        $uParams[]  = $callerUser;
+                    }
+                    $uSecStmt = $pdo->prepare('SELECT id, section_assignment FROM users WHERE ' . implode(' OR ', $uClauses) . ' LIMIT 1');
+                    $uSecStmt->execute($uParams);
                     if ($uSecRow = $uSecStmt->fetch(PDO::FETCH_ASSOC)) {
                         if ($callerId <= 0) $callerId = (int)$uSecRow['id'];
                         if ($adviserSection === '') $adviserSection = trim((string)($uSecRow['section_assignment'] ?? ''));
@@ -329,16 +339,28 @@ try {
                         $pUser = trim((string)($student['portal_username'] ?? ''));
                         $sFullName = trim((string)($student['full_name'] ?? ''));
 
-                        $fStmt = $pdo->prepare("
+                        $fileClauses = ['student_id = ?'];
+                        $fileParams  = [$spId];
+                        if ($uId > 0) {
+                            $fileClauses[] = 'student_id = ?';
+                            $fileParams[]  = $uId;
+                        }
+                        if ($pUser !== '') {
+                            $fileClauses[] = 'LOWER(TRIM(user_id)) = LOWER(TRIM(?))';
+                            $fileParams[]  = $pUser;
+                        }
+                        if ($sFullName !== '') {
+                            $fileClauses[] = 'LOWER(TRIM(student_name)) = LOWER(TRIM(?))';
+                            $fileParams[]  = $sFullName;
+                        }
+
+                        $fStmt = $pdo->prepare('
                             SELECT id, document_name, category, file_name, status, version, uploaded_at
                             FROM files
-                            WHERE student_id = ?
-                               OR (? > 0 AND student_id = ?)
-                               OR (? != '' AND LOWER(TRIM(user_id)) = LOWER(TRIM(?)))
-                               OR (? != '' AND LOWER(TRIM(student_name)) = LOWER(TRIM(?)))
+                            WHERE ' . implode(' OR ', $fileClauses) . '
                             ORDER BY version DESC, id DESC
-                        ");
-                        $fStmt->execute([$spId, $uId, $uId, $pUser, $pUser, $sFullName, $sFullName]);
+                        ');
+                        $fStmt->execute($fileParams);
                         $files = $fStmt->fetchAll(PDO::FETCH_ASSOC);
 
                         $docs = [];
