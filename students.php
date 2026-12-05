@@ -1078,9 +1078,8 @@ try {
             if (!$partnerRecord) {
                 jsonError("Partner industry '{$company}' does not exist in official verified school partner records.", 400);
             }
-            $moaStatus = strtolower(trim($partnerRecord['moa_status'] ?? ''));
-            $isDateExpired = !empty($partnerRecord['expiration_date']) && strtotime($partnerRecord['expiration_date']) < strtotime(date('Y-m-d'));
-            if (empty($partnerRecord['is_active']) || $moaStatus === 'expired' || $moaStatus !== 'active' || $isDateExpired) {
+            $isDateExpired = !empty($partnerRecord['expiration_date']) && strtotime(substr((string)$partnerRecord['expiration_date'], 0, 10)) < strtotime(date('Y-m-d'));
+            if (empty($partnerRecord['is_active']) || $isDateExpired) {
                 jsonError("Cannot deploy student to '{$company}': The Memorandum of Agreement (MOA) is expired or inactive. Deployment is blocked.", 400);
             }
 

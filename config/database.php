@@ -323,6 +323,16 @@ function mapPartnerRow(array $row): array
     $remaining = isset($row['slots_remaining']) ? (int)$row['slots_remaining'] : max(0, $avail - $taken);
     $capacityPct = $avail > 0 ? min(100, (int)round(($taken / $avail) * 100)) : 0;
 
+    $rawExpDate = trim((string) ($row['expiration_date'] ?? ''));
+    $autoMoaStatus = 'active';
+    if ($rawExpDate !== '') {
+        $expTs = strtotime(substr($rawExpDate, 0, 10));
+        $todayTs = strtotime(date('Y-m-d'));
+        if ($expTs !== false && $todayTs !== false && $expTs < $todayTs) {
+            $autoMoaStatus = 'expired';
+        }
+    }
+
     return [
         'id'                 => (int) $row['id'],
         'companyName'        => $row['company_name'],
@@ -340,7 +350,7 @@ function mapPartnerRow(array $row): array
         'capacityPercentage' => $capacityPct,
         'isFull'             => $avail > 0 && $remaining <= 0,
         'compatibleStrands'  => $row['compatible_strands'] ?? '',
-        'moaStatus'          => $row['moa_status'],
+        'moaStatus'          => $autoMoaStatus,
         'dateSigned'         => $row['date_signed'],
         'expirationDate'     => $row['expiration_date'],
         'isActive'           => (bool) $row['is_active'],

@@ -90,13 +90,13 @@ try {
 
         $activePlacements = (int)$pdo->query("SELECT COUNT(*) FROM student_profiles WHERE company_assignment IS NOT NULL AND TRIM(company_assignment) != '' AND LOWER(TRIM(company_assignment)) != 'not assigned'")->fetchColumn();
         $totalPartners = (int)$pdo->query("SELECT COUNT(*) FROM partners")->fetchColumn();
-        $activeMoas = (int)$pdo->query("SELECT COUNT(*) FROM partners WHERE moa_status = 'active'")->fetchColumn();
+        $activeMoas = (int)$pdo->query("SELECT COUNT(*) FROM partners WHERE is_active = 1 AND (expiration_date IS NULL OR expiration_date >= CURDATE())")->fetchColumn();
 
         $pendingTransfers = (int)$pdo->query("SELECT COUNT(*) FROM company_transfers WHERE status = 'pending'")->fetchColumn();
         $pendingDtrs = (int)$pdo->query("SELECT COUNT(*) FROM dtr_records WHERE status IN ('Pending', 'submitted') OR teacher_status = 'pending'")->fetchColumn();
         $pendingFiles = (int)$pdo->query("SELECT COUNT(*) FROM files WHERE status = 'pending'")->fetchColumn();
         $pendingJournals = (int)$pdo->query("SELECT COUNT(*) FROM accomplishment_journals WHERE status = 'pending'")->fetchColumn();
-        $expiredMoas = (int)$pdo->query("SELECT COUNT(*) FROM partners WHERE moa_status = 'expired' OR (expiration_date IS NOT NULL AND expiration_date < CURDATE())")->fetchColumn();
+        $expiredMoas = (int)$pdo->query("SELECT COUNT(*) FROM partners WHERE is_active = 1 AND expiration_date IS NOT NULL AND expiration_date < CURDATE()")->fetchColumn();
         $pendingEvals = (int)$pdo->query("SELECT COUNT(*) FROM evaluations WHERE (status != 'completed' AND status != 'evaluated-sealed') OR final_grade = 0")->fetchColumn();
 
         $itemsNeedingAttention = $pendingTransfers + $pendingDtrs + $pendingFiles + $pendingJournals + $expiredMoas;

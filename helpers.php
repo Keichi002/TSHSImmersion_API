@@ -2142,6 +2142,19 @@ function serializeCompanyAssignments($raw, bool $applyTitleCase = true): ?string
     return json_encode(array_values($items), JSON_UNESCAPED_UNICODE);
 }
 
+function computeAutomaticPartnerMoaStatus(?string $expirationDate): string
+{
+    $exp = trim((string) ($expirationDate ?? ''));
+    if ($exp !== '') {
+        $expTs = strtotime(substr($exp, 0, 10));
+        $todayTs = strtotime(date('Y-m-d'));
+        if ($expTs !== false && $todayTs !== false && $expTs < $todayTs) {
+            return 'expired';
+        }
+    }
+    return 'active';
+}
+
 /**
  * Promote a partner's MOA status from pending/empty to active once a supervisor
  * (or admin) acknowledges an MOA submission for that partner.
@@ -2155,13 +2168,16 @@ function activatePartnerOnMoaAcknowledged(PDO $pdo, int $partnerId = 0, string $
     try {
         $stmt = $pdo->prepare("
             UPDATE partners
-               SET moa_status = 'active',
+               SET moa_status = CASE
+                       WHEN expiration_date IS NOT NULL AND expiration_date < CURRENT_DATE THEN 'expired'
+                       ELSE 'active'
+                   END,
                    date_signed = COALESCE(date_signed, CURRENT_DATE)
              WHERE (
                    (? > 0 AND id = ?)
                    OR (? != '' AND LOWER(TRIM(company_name)) = LOWER(TRIM(?)))
                )
-               AND LOWER(TRIM(COALESCE(moa_status, 'pending'))) IN ('pending', '')
+               AND LOWER(TRIM(COALESCE(moa_status, 'pending'))) != 'active'
         ");
         $stmt->execute([$partnerId, $partnerId, $cleanName, $cleanName]);
         return $stmt->rowCount() > 0;
@@ -2171,33 +2187,38 @@ function activatePartnerOnMoaAcknowledged(PDO $pdo, int $partnerId = 0, string $
 }
 
 /**
- * Heal any partner rows still marked pending even though an MOA submission
- * for them has been acknowledged/received more recently than the partner update.
+ * Automatically keep partners.moa_status synchronized with expiration_date:
+ * - expired when expiration_date < CURRENT_DATE
+ * - active when not expired (heals any legacy 'pending' / stale rows)
  */
 function reconcileAcknowledgedPartnerMoas(PDO $pdo): int
 {
+    $updated = 0;
     try {
-        $stmt = $pdo->query("
+        $expStmt = $pdo->query("
+            UPDATE partners
+               SET moa_status = 'expired'
+             WHERE expiration_date IS NOT NULL
+               AND expiration_date < CURRENT_DATE
+               AND LOWER(TRIM(COALESCE(moa_status, ''))) != 'expired'
+        ");
+        if ($expStmt) {
+            $updated += $expStmt->rowCount();
+        }
+        $actStmt = $pdo->query("
             UPDATE partners
                SET moa_status = 'active',
                    date_signed = COALESCE(date_signed, CURRENT_DATE)
-             WHERE LOWER(TRIM(COALESCE(moa_status, 'pending'))) IN ('pending', '')
-               AND EXISTS (
-                   SELECT 1
-                     FROM moa_submissions ms
-                    WHERE (
-                          ms.partner_id = partners.id
-                          OR LOWER(TRIM(ms.company_name)) = LOWER(TRIM(partners.company_name))
-                      )
-                      AND LOWER(TRIM(COALESCE(ms.status, ''))) = 'received'
-                      AND ms.received_at IS NOT NULL
-                      AND (partners.updated_at IS NULL OR ms.received_at >= partners.updated_at)
-               )
+             WHERE (expiration_date IS NULL OR expiration_date >= CURRENT_DATE)
+               AND LOWER(TRIM(COALESCE(moa_status, 'pending'))) != 'active'
         ");
-        return $stmt ? $stmt->rowCount() : 0;
+        if ($actStmt) {
+            $updated += $actStmt->rowCount();
+        }
     } catch (Throwable $e) {
-        return 0;
+        return $updated;
     }
+    return $updated;
 }
 
 

@@ -119,9 +119,9 @@ try {
         $contactNumber = trim($input['contactNumber'] ?? ($input['phone'] ?? ''));
         $email = trim($input['email'] ?? '');
         $slots = (int) ($input['slotsAvailable'] ?? ($input['slots'] ?? 0));
-        $moaStatus = normalizeMoaStatus((string)($input['moaStatus'] ?? ($input['moa_status'] ?? 'active')), 'active');
         $dateSigned = $input['dateSigned'] ?? null;
         $expirationDate = $input['expirationDate'] ?? null;
+        $moaStatus = computeAutomaticPartnerMoaStatus($expirationDate ?: null);
 
         if ($companyName === '' || $address === '') {
             jsonError('Company name and address are required.', 400, ['field' => $companyName === '' ? 'companyName' : 'address']);
@@ -192,10 +192,9 @@ try {
         $contactNumber = trim($input['contactNumber'] ?? ($input['phone'] ?? ($existing['contact_number'] ?? '')));
         $email = trim($input['email'] ?? ($existing['email'] ?? ''));
         $slots = (int) ($input['slotsAvailable'] ?? ($input['slots'] ?? $existing['slots_available']));
-        $existingStatus = strtolower(trim((string) ($existing['moa_status'] ?? 'active')));
-        $moaStatus = normalizeMoaStatus((string)($input['moaStatus'] ?? ($input['moa_status'] ?? $existingStatus)), $existingStatus);
-        $dateSigned = $input['dateSigned'] ?? $existing['date_signed'];
-        $expirationDate = $input['expirationDate'] ?? $existing['expiration_date'];
+        $dateSigned = array_key_exists('dateSigned', $input) ? ($input['dateSigned'] ?: null) : $existing['date_signed'];
+        $expirationDate = array_key_exists('expirationDate', $input) ? ($input['expirationDate'] ?: null) : $existing['expiration_date'];
+        $moaStatus = computeAutomaticPartnerMoaStatus($expirationDate ?: null);
         $isActive = array_key_exists('isActive', $input) ? (int) (bool) $input['isActive'] : (int) $existing['is_active'];
 
         if ($companyName === '') {
