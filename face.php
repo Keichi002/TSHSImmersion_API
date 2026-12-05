@@ -328,12 +328,23 @@ try {
             }
 
             if ($studentId > 0) {
-                $updateProfile = $pdo->prepare('
-                    UPDATE student_profiles
-                    SET face_descriptor = ?, face_photo = ?, photo = COALESCE(?, photo), face_registered_at = CURRENT_TIMESTAMP
-                    WHERE id = ?
-                ');
-                $updateProfile->execute([$descriptorJson, $facePhoto ?: null, $facePhoto ?: null, $studentId]);
+                try {
+                    $updateProfile = $pdo->prepare('
+                        UPDATE student_profiles
+                        SET face_descriptor = ?, face_photo = ?, photo = COALESCE(?, photo), face_registered_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                    ');
+                    $updateProfile->execute([$descriptorJson, $facePhoto ?: null, $facePhoto ?: null, $studentId]);
+                } catch (Throwable $spErr) {
+                    try {
+                        $updateProfileFallback = $pdo->prepare('
+                            UPDATE student_profiles
+                            SET face_descriptor = ?, face_photo = ?, photo = COALESCE(?, photo)
+                            WHERE id = ?
+                        ');
+                        $updateProfileFallback->execute([$descriptorJson, $facePhoto ?: null, $facePhoto ?: null, $studentId]);
+                    } catch (Throwable $ignored) {}
+                }
             }
 
             if (!empty($facePhoto)) {
@@ -378,7 +389,9 @@ try {
                 jsonError('Failed to persist face registration in database.', 500);
             }
 
-            logAudit($pdo, $username, $studentId, 'FACE_REGISTERED', 'biometrics', $studentId, 'success', "Face successfully registered for {$studentName} by {$registeredBy}");
+            try {
+                logAudit($pdo, $username, $studentId, 'FACE_REGISTERED', 'biometrics', $studentId, 'success', "Face successfully registered for {$studentName} by {$registeredBy}");
+            } catch (Throwable $ignored) {}
 
             jsonSuccess([
                 'registered' => true,
