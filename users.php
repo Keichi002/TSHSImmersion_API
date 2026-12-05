@@ -108,7 +108,7 @@ function dispatchCredentialsEmailAsync(array $jobs): bool
                     (string)$job['toEmail'],
                     (string)($job['fullName'] ?? ''),
                     (string)($job['username'] ?? ''),
-                    (string)($job['pin'] ?? ''),
+                    (string)($job['password'] ?? ''),
                     (string)($job['senderTitle'] ?? 'System Administrator'),
                     (string)($job['portalUrl'] ?? '')
                 );
@@ -121,6 +121,7 @@ function dispatchCredentialsEmailAsync(array $jobs): bool
 
 try {
     $pdo = getConnection();
+    $pwCol = resolveUserPasswordColumn($pdo);
     try { $pdo->exec("ALTER TABLE users MODIFY COLUMN role ENUM('admin','teacher','student','supervisor','monitor','adviser') NOT NULL DEFAULT 'student'"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE users ADD COLUMN sub_role VARCHAR(50) NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE users ADD COLUMN section_assignment VARCHAR(100) NULL"); } catch (Throwable $e) {}
@@ -130,7 +131,7 @@ try {
     if ($method === 'GET') {
         // Soft authentication for directory reads:
         // Do not reject GET directory requests with 401, as frontend components and tables read user directory across sessions.
-        // Sensitive hashes (pin_hash) are strictly omitted in mapUserRow.
+        // Sensitive hashes (password_hash) are strictly omitted in mapUserRow.
         $sessionUser = getCurrentUserSession();
         $actor = actorFromRequest([]);
 
@@ -337,16 +338,20 @@ try {
                 jsonError("User '{$userRow['full_name']}' does not have a valid email address configured.", 422);
             }
 
-            $providedPin = trim((string)($input['pin'] ?? ($input['password'] ?? '')));
-            if ($providedPin !== '') {
-                $newPin = $providedPin;
+            $providedPassword = trim((string)($input['password'] ?? ''));
+            if ($providedPassword !== '') {
+                $pwErr = validateComplexPassword($providedPassword);
+                if ($pwErr !== null) {
+                    jsonError($pwErr, 422);
+                }
+                $newPassword = $providedPassword;
             } else {
-                $newPin = str_pad((string)random_int(1000, 9999), 4, '0', STR_PAD_LEFT);
+                $newPassword = generateComplexPassword();
             }
-            $pinHash = password_hash($newPin, PASSWORD_DEFAULT);
+            $newPasswordHash = password_hash($newPassword, PASSWORD_DEFAULT);
 
-            $upd = $pdo->prepare("UPDATE users SET pin_hash = ? WHERE id = ?");
-            $upd->execute([$pinHash, (int)$userRow['id']]);
+            $upd = $pdo->prepare("UPDATE users SET {$pwCol} = ? WHERE id = ?");
+            $upd->execute([$newPasswordHash, (int)$userRow['id']]);
 
             $senderName = $actor['fullName'] ?? ($actor['full_name'] ?? ($actor['username'] ?? 'Work Immersion Coordinator'));
             if ($userRow['role'] === 'student') {
@@ -359,7 +364,7 @@ try {
             $sent = false;
             $errorMsg = null;
             try {
-                $sent = sendStudentCredentialsEmail($email, $userRow['full_name'], $userRow['username'], $newPin, $senderName);
+                $sent = sendStudentCredentialsEmail($email, $userRow['full_name'], $userRow['username'], $newPassword, $senderName);
             } catch (Throwable $e) {
                 $errorMsg = $e->getMessage();
             }
@@ -381,7 +386,7 @@ try {
                 $userRow['role'],
                 'account_credentials_sent',
                 'Account Credentials Sent',
-                "Your login credentials and 4-digit PIN have been dispatched to your email ({$email}).",
+                "Your login credentials and password have been dispatched to your email ({$email}).",
                 (int)$userRow['id']
             );
 
@@ -392,7 +397,7 @@ try {
                     'username' => $userRow['username'],
                     'fullName' => $userRow['full_name'],
                     'email' => $email,
-                    'message' => "Account information and login PIN successfully sent to {$email}."
+                    'message' => "Account information and login password successfully sent to {$email}."
                 ]);
             } else {
                 jsonError("Failed to deliver email to {$email}. Please verify your email/SMTP settings. " . ($errorMsg ? "({$errorMsg})" : ""), 500);
@@ -422,7 +427,7 @@ try {
             $failedCount = 0;
             $details = [];
 
-            $updPinStmt = $pdo->prepare("UPDATE users SET pin_hash = ? WHERE id = ?");
+            $updPwStmt = $pdo->prepare("UPDATE users SET {$pwCol} = ? WHERE id = ?");
 
             foreach ($activeUsers as $u) {
                 $uEmail = trim($u['email'] ?? '');
@@ -432,8 +437,8 @@ try {
                     continue;
                 }
 
-                $newPin = str_pad((string)random_int(1000, 9999), 4, '0', STR_PAD_LEFT);
-                $updPinStmt->execute([password_hash($newPin, PASSWORD_DEFAULT), (int)$u['id']]);
+                $newPassword = generateComplexPassword();
+                $updPwStmt->execute([password_hash($newPassword, PASSWORD_DEFAULT), (int)$u['id']]);
 
                 $uSender = $senderName;
                 if ($u['role'] === 'student') {
@@ -445,7 +450,7 @@ try {
 
                 $isSent = false;
                 try {
-                    $isSent = sendStudentCredentialsEmail($uEmail, $u['full_name'], $u['username'], $newPin, $uSender);
+                    $isSent = sendStudentCredentialsEmail($uEmail, $u['full_name'], $u['username'], $newPassword, $uSender);
                 } catch (Throwable $e) {
                     $isSent = false;
                 }
@@ -453,7 +458,7 @@ try {
                 if ($isSent) {
                     $sentCount++;
                     $details[] = ['username' => $u['username'], 'email' => $uEmail, 'status' => 'sent'];
-                    createNotification($pdo, $u['username'], $u['role'], 'account_credentials_sent', 'Account Credentials Sent', "Your login PIN has been updated and emailed to {$uEmail}.", (int)$u['id']);
+                    createNotification($pdo, $u['username'], $u['role'], 'account_credentials_sent', 'Account Credentials Sent', "Your login password has been updated and emailed to {$uEmail}.", (int)$u['id']);
                 } else {
                     $failedCount++;
                     $details[] = ['username' => $u['username'], 'email' => $uEmail, 'status' => 'failed'];
@@ -672,11 +677,14 @@ try {
         if (isset($input['action']) && $input['action'] === 'bulk_create_students') {
             $studentsPayload = (isset($input['students']) && is_array($input['students'])) ? $input['students'] : [];
             $studentIds = $input['student_ids'] ?? ($input['studentIds'] ?? []);
-            $pinMode = strtolower(trim((string)($input['pinMode'] ?? 'auto')));
-            $defaultPin = trim((string)($input['defaultPin'] ?? ''));
+            $passwordMode = strtolower(trim((string)($input['passwordMode'] ?? 'auto')));
+            $defaultPassword = trim((string)($input['defaultPassword'] ?? ''));
 
-            if ($pinMode === 'custom' && strlen($defaultPin) < 4) {
-                jsonError('Custom default password / PIN must be at least 4 characters.', 422);
+            if ($passwordMode === 'custom') {
+                $pwErr = validateComplexPassword($defaultPassword);
+                if ($pwErr !== null) {
+                    jsonError('Custom default password: ' . $pwErr, 422);
+                }
             }
 
             $reqTeacherId = isset($input['teacherId']) ? (int)$input['teacherId'] : (isset($input['teacher_id']) ? (int)$input['teacher_id'] : 0);
@@ -844,17 +852,17 @@ try {
                     $candIdx++;
                 }
 
-                $genPin = ($pinMode === 'custom') ? $defaultPin : str_pad((string)random_int(1000, 9999), 4, '0', STR_PAD_LEFT);
+                $genPassword = ($passwordMode === 'custom') ? $defaultPassword : generateComplexPassword();
                 $finalEmail = $stuEmail !== '' ? $stuEmail : "{$candUser}@tshs.edu.ph";
 
                 $pdo->beginTransaction();
                 try {
                     ensureStudentProfileNameColumns($pdo);
                     $nameParts = resolvePersonNameParts($cand, is_array($st) ? $st : []);
-                    $uIns = $pdo->prepare('
-                        INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, company_assignment, track, pin_hash, status)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, "student", ?, ?, ?, "active")
-                    ');
+                    $uIns = $pdo->prepare("
+                        INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, company_assignment, track, {$pwCol}, status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, \"student\", ?, ?, ?, \"active\")
+                    ");
                     $uIns->execute([
                         $fullName,
                         $nameParts['firstName'] !== '' ? $nameParts['firstName'] : null,
@@ -866,7 +874,7 @@ try {
                         $cand['contactNumber'] !== '' ? $cand['contactNumber'] : null,
                         $cand['companyAssignment'] !== '' ? $cand['companyAssignment'] : null,
                         $cand['track'] !== '' ? $cand['track'] : null,
-                        password_hash($genPin, PASSWORD_DEFAULT)
+                        password_hash($genPassword, PASSWORD_DEFAULT)
                     ]);
                     $newUserId = (int)$pdo->lastInsertId();
 
@@ -957,7 +965,7 @@ try {
                         'toEmail'       => $finalEmail,
                         'fullName'      => $fullName,
                         'username'      => $candUser,
-                        'pin'           => $genPin,
+                        'password'      => $genPassword,
                         'senderTitle'   => !empty($st['teacher_name']) ? $st['teacher_name'] : ($reqTeacherName ?: 'Work Immersion Coordinator'),
                         'portalUrl'     => $portalUrl,
                         'actorUsername' => $actor['username'] ?? 'teacher',
@@ -973,7 +981,7 @@ try {
                     'lrn'         => $finalLrn,
                     'username'    => $candUser,
                     'email'       => $finalEmail,
-                    'pin'         => $genPin,
+                    'password'    => $genPassword,
                     'emailQueued' => $shouldQueueEmail,
                 ];
             }
@@ -1011,7 +1019,7 @@ try {
         $username = trim($input['username'] ?? '');
         $email = strtolower(trim($input['email'] ?? ''));
         $role = strtolower(trim($input['role'] ?? ''));
-        $pin = trim($input['pin'] ?? ($input['password'] ?? ''));
+        $password = trim($input['password'] ?? '');
         $status = strtolower(trim($input['status'] ?? 'active'));
         $contactNumber = trim($input['contactNumber'] ?? ($input['contact_number'] ?? ($input['phone'] ?? '')));
 
@@ -1020,8 +1028,8 @@ try {
         $targetEmail = $email !== '' ? $email : null;
         $emailError = null;
 
-        if ($fullName === '' || $username === '' || $role === '' || $pin === '') {
-            jsonError('Full name, username, role, and PIN are required.');
+        if ($fullName === '' || $username === '' || $role === '' || $password === '') {
+            jsonError('Full name, username, role, and password are required.');
         }
         if ($email === '') {
             jsonError('Email address is required.');
@@ -1042,8 +1050,9 @@ try {
         if (!in_array($role, VALID_ROLES, true)) {
             jsonError('Invalid role. Allowed: admin, teacher, student, supervisor.');
         }
-        if (strlen($pin) < 4) {
-            jsonError('Password / PIN must be at least 4 characters.');
+        $pwErr = validateComplexPassword($password);
+        if ($pwErr !== null) {
+            jsonError($pwErr, 422);
         }
         if (!in_array($status, VALID_STATUSES, true)) {
             jsonError('Invalid status.');
@@ -1103,8 +1112,8 @@ try {
 
         $track = trim($input['track'] ?? ($input['strand'] ?? ''));
         $stmt = $pdo->prepare(
-            'INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, sub_role, company_assignment, section_assignment, track, pin_hash, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            "INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, sub_role, company_assignment, section_assignment, track, {$pwCol}, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         );
         $stmt->execute([
             $fullName,
@@ -1120,7 +1129,7 @@ try {
             $companyAssignment !== '' ? $companyAssignment : null,
             $sectionAssignment !== '' ? $sectionAssignment : null,
             $track !== '' ? $track : null,
-            password_hash($pin, PASSWORD_DEFAULT),
+            password_hash($password, PASSWORD_DEFAULT),
             $status,
         ]);
 
@@ -1323,7 +1332,7 @@ try {
                     'toEmail'       => $targetEmail,
                     'fullName'      => $fullName,
                     'username'      => $username,
-                    'pin'           => $pin,
+                    'password'      => $password,
                     'senderTitle'   => $teacherName ?: 'Work Immersion Coordinator',
                     'portalUrl'     => buildPortalUrl(),
                     'actorUsername' => $actor['username'] ?? 'admin',
@@ -1344,7 +1353,7 @@ try {
                     'toEmail'       => $targetEmail,
                     'fullName'      => $fullName,
                     'username'      => $username,
-                    'pin'           => $pin,
+                    'password'      => $password,
                     'senderTitle'   => $senderTitle,
                     'portalUrl'     => buildPortalUrl(),
                     'actorUsername' => $actor['username'] ?? 'admin',
@@ -1444,7 +1453,7 @@ try {
         $contactNumber = array_key_exists('contactNumber', $input) ? trim((string) $input['contactNumber']) : (array_key_exists('contact_number', $input) ? trim((string) $input['contact_number']) : $existing['contact_number']);
         $role = strtolower(trim($input['role'] ?? $existing['role']));
         $status = strtolower(trim($input['status'] ?? $existing['status']));
-        $pin = trim($input['pin'] ?? ($input['password'] ?? ''));
+        $password = trim($input['password'] ?? '');
 
         if ($fullName === '' || $username === '') {
             jsonError('Full name and username are required.');
@@ -1465,13 +1474,18 @@ try {
         if (!in_array($status, VALID_STATUSES, true)) {
             jsonError('Invalid status.');
         }
-        if ($pin !== '' && strlen($pin) < 4) {
-            jsonError('Password / PIN must be at least 4 characters.');
+        if ($password !== '') {
+            $pwErr = validateComplexPassword($password);
+            if ($pwErr !== null) {
+                jsonError($pwErr, 422);
+            }
         }
 
-        if (isset($input['currentPin']) && $input['currentPin'] !== '') {
-            if (!empty($existing['pin_hash']) && !password_verify($input['currentPin'], $existing['pin_hash'])) {
-                jsonError('Current password / PIN is incorrect.', 400);
+        $currentPassword = (string)($input['currentPassword'] ?? '');
+        if ($currentPassword !== '') {
+            $existingHash = (string)($existing[$pwCol] ?? ($existing['password_hash'] ?? ($existing['pin_hash'] ?? '')));
+            if ($existingHash !== '' && !password_verify($currentPassword, $existingHash)) {
+                jsonError('Current password is incorrect.', 400);
             }
         }
 
@@ -1546,9 +1560,9 @@ try {
 
         $track = trim($input['track'] ?? ($input['strand'] ?? ($existing['track'] ?? '')));
 
-        if ($pin !== '') {
+        if ($password !== '') {
             $update = $pdo->prepare(
-                'UPDATE users SET full_name = ?, first_name = ?, middle_name = ?, last_name = ?, suffix = ?, username = ?, email = ?, contact_number = ?, role = ?, sub_role = ?, company_assignment = ?, section_assignment = ?, track = ?, status = ?, pin_hash = ? WHERE id = ?'
+                "UPDATE users SET full_name = ?, first_name = ?, middle_name = ?, last_name = ?, suffix = ?, username = ?, email = ?, contact_number = ?, role = ?, sub_role = ?, company_assignment = ?, section_assignment = ?, track = ?, status = ?, {$pwCol} = ? WHERE id = ?"
             );
             $update->execute([
                 $fullName,
@@ -1565,7 +1579,7 @@ try {
                 $sectionAssignment !== '' ? $sectionAssignment : null,
                 $track !== '' ? $track : null,
                 $status,
-                password_hash($pin, PASSWORD_DEFAULT),
+                password_hash($password, PASSWORD_DEFAULT),
                 $id,
             ]);
         } else {
@@ -1696,9 +1710,9 @@ try {
         if ($sendCreds) {
             $targetEmail = trim((string)($updatedUser['email'] ?? ($email ?? '')));
             if (!empty($targetEmail) && filter_var($targetEmail, FILTER_VALIDATE_EMAIL)) {
-                $pinToSend = $pin !== '' ? $pin : str_pad((string)random_int(1000, 9999), 4, '0', STR_PAD_LEFT);
-                if ($pin === '') {
-                    $pdo->prepare("UPDATE users SET pin_hash = ? WHERE id = ?")->execute([password_hash($pinToSend, PASSWORD_DEFAULT), $id]);
+                $passwordToSend = $password !== '' ? $password : generateComplexPassword();
+                if ($password === '') {
+                    $pdo->prepare("UPDATE users SET {$pwCol} = ? WHERE id = ?")->execute([password_hash($passwordToSend, PASSWORD_DEFAULT), $id]);
                 }
                 $senderName = $actor['fullName'] ?? ($actor['full_name'] ?? ($actor['username'] ?? 'Work Immersion Coordinator'));
                 if ($role === 'student' || ($existing['role'] ?? '') === 'student') {
@@ -1714,7 +1728,7 @@ try {
                     'toEmail'       => $targetEmail,
                     'fullName'      => $updatedUser['fullName'] ?? $fullName,
                     'username'      => $updatedUser['username'] ?? $username,
-                    'pin'           => $pinToSend,
+                    'password'      => $passwordToSend,
                     'senderTitle'   => $senderName,
                     'portalUrl'     => buildPortalUrl(),
                     'actorUsername' => $actor['username'] ?? 'admin',

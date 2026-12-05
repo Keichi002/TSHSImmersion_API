@@ -300,7 +300,7 @@ function mapUserRow(array $row): array
         'face_photo'       => $row['face_photo'] ?? ($row['facePhoto'] ?? null),
         'createdAt'        => $row['created_at'],
         'updatedAt'        => $row['updated_at'],
-        // NOTE: pin_hash is intentionally never returned to the client
+        // NOTE: password_hash is intentionally never returned to the client
     ];
     if (isset($row['student_lrn'])) $mapped['lrn'] = $row['student_lrn'];
     if (isset($row['student_track'])) $mapped['track'] = $row['student_track'];

@@ -28,10 +28,11 @@ function seedDatabase(PDO $pdo): void
 
     $userCount = (int) $pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
     if ($userCount === 0) {
+        $pwCol = resolveUserPasswordColumn($pdo);
         $stmt = $pdo->prepare(
-            'INSERT INTO users (full_name, username, email, role, pin_hash, status) VALUES (?, ?, ?, ?, ?, ?)'
+            "INSERT INTO users (full_name, username, email, role, {$pwCol}, status) VALUES (?, ?, ?, ?, ?, ?)"
         );
-        $stmt->execute(['System Administrator', 'admin', 'admin@tshs.edu.ph', 'admin', password_hash('1111', PASSWORD_DEFAULT), 'active']);
+        $stmt->execute(['System Administrator', 'admin', 'admin@tshs.edu.ph', 'admin', password_hash('Admin@2026!', PASSWORD_DEFAULT), 'active']);
     }
 
     logAudit($pdo, 'system', null, 'Database seeded with admin user', 'system', null);

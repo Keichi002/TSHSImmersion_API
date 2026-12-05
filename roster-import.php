@@ -308,7 +308,7 @@ try {
     }
 
     // Student profiles are imported to advisory roster without user accounts by default (user_id = NULL).
-    // Accounts are created when teacher or admin explicitly adds an account with a PIN.
+    // Accounts are created when teacher or admin explicitly adds an account with a password.
 
     $totalProcessed = $addedCount + $updatedCount + count($skippedRows);
     $summary = "{$addedCount} added, {$updatedCount} updated, " . count($skippedRows) . " skipped";

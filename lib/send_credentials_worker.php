@@ -43,7 +43,7 @@ foreach ($jobs as $job) {
     $targetEmail = trim((string)($job['toEmail'] ?? ''));
     $fullName = (string)($job['fullName'] ?? '');
     $username = (string)($job['username'] ?? '');
-    $pin = (string)($job['pin'] ?? '');
+    $password = (string)($job['password'] ?? '');
     $senderTitle = (string)($job['senderTitle'] ?? 'System Administrator');
     $portalUrl = (string)($job['portalUrl'] ?? '');
     $userId = isset($job['userId']) ? (int)$job['userId'] : null;
@@ -56,7 +56,7 @@ foreach ($jobs as $job) {
     }
 
     try {
-        $sent = sendStudentCredentialsEmail($targetEmail, $fullName, $username, $pin, $senderTitle, $portalUrl);
+        $sent = sendStudentCredentialsEmail($targetEmail, $fullName, $username, $password, $senderTitle, $portalUrl);
         if ($pdo) {
             if ($sent) {
                 logAudit($pdo, $actorUsername, $actorUserId, "Email Sent - {$auditScope}", 'user', $userId, 'success', "Sent login credentials to {$targetEmail}");

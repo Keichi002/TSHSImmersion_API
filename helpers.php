@@ -525,7 +525,7 @@ function buildPortalUrl(): string
     return $proto . '://' . $host . rtrim((string)$base, '/\\') . '/index.html';
 }
 
-function sendStudentCredentialsEmail(string $toEmail, string $studentName, string $username, string $pin, string $teacherName = 'Teacher Coordinator', string $portalUrl = ''): bool
+function sendStudentCredentialsEmail(string $toEmail, string $studentName, string $username, string $password, string $teacherName = 'Teacher Coordinator', string $portalUrl = ''): bool
 {
     if (empty($toEmail) || !filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
         return false;
@@ -557,7 +557,7 @@ function sendStudentCredentialsEmail(string $toEmail, string $studentName, strin
     .cred-row:last-child { border-bottom: none; }
     .cred-label { color: #64748b; font-weight: 600; font-size: 12.5px; }
     .cred-val { color: #0f172a; font-weight: 700; font-family: monospace; font-size: 14px; }
-    .pin-val { color: #2563eb; font-size: 17px; letter-spacing: 3px; }
+    .password-val { color: #2563eb; font-size: 15px; letter-spacing: 1px; }
     .action-row { text-align: center; margin: 26px 0 16px; }
     .btn-portal { display: inline-block; background: #182f4c; color: #ffffff !important; padding: 12px 30px; font-size: 14px; font-weight: 700; text-decoration: none; border-radius: 8px; box-shadow: 0 2px 8px rgba(24, 47, 76, 0.25); }
     .note-text { font-size: 12px; color: #64748b; text-align: center; margin-top: 14px; line-height: 1.4; }
@@ -585,8 +585,8 @@ function sendStudentCredentialsEmail(string $toEmail, string $studentName, strin
           <span class="cred-val">' . htmlspecialchars($toEmail) . '</span>
         </div>
         <div class="cred-row">
-          <span class="cred-label">4-Digit Security PIN:</span>
-          <span class="cred-val pin-val">' . htmlspecialchars($pin) . '</span>
+          <span class="cred-label">Login Password:</span>
+          <span class="cred-val password-val">' . htmlspecialchars($password) . '</span>
         </div>
       </div>
       <div class="action-row">
@@ -1764,6 +1764,91 @@ function streamAuthorizedStudentFile(): void
         http_response_code(500);
         exit('Unable to download file.');
     }
+}
+
+/**
+ * Generate a cryptographically random complex password containing uppercase,
+ * lowercase, numeric, and special characters.
+ */
+function generateComplexPassword(int $length = 12): string
+{
+    $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    $lower = 'abcdefghijkmnopqrstuvwxyz';
+    $digits = '23456789';
+    $symbols = '!@#$%*?';
+    $all = $upper . $lower . $digits . $symbols;
+
+    $targetLen = max(8, $length);
+    $chars = [
+        $upper[random_int(0, strlen($upper) - 1)],
+        $upper[random_int(0, strlen($upper) - 1)],
+        $lower[random_int(0, strlen($lower) - 1)],
+        $lower[random_int(0, strlen($lower) - 1)],
+        $digits[random_int(0, strlen($digits) - 1)],
+        $digits[random_int(0, strlen($digits) - 1)],
+        $symbols[random_int(0, strlen($symbols) - 1)],
+        $symbols[random_int(0, strlen($symbols) - 1)],
+    ];
+
+    $allLen = strlen($all);
+    while (count($chars) < $targetLen) {
+        $chars[] = $all[random_int(0, $allLen - 1)];
+    }
+
+    for ($i = count($chars) - 1; $i > 0; $i--) {
+        $j = random_int(0, $i);
+        [$chars[$i], $chars[$j]] = [$chars[$j], $chars[$i]];
+    }
+
+    return implode('', $chars);
+}
+
+/**
+ * Validate password complexity for account creation, password resets, and updates.
+ * Returns null if valid, or a descriptive error message otherwise.
+ */
+function validateComplexPassword(string $password): ?string
+{
+    if (strlen($password) < 8) {
+        return 'Password must be at least 8 characters long.';
+    }
+    if (!preg_match('/[A-Z]/', $password) || !preg_match('/[a-z]/', $password) || !preg_match('/[0-9]/', $password) || !preg_match('/[^a-zA-Z0-9\s]/', $password)) {
+        return 'Password must include uppercase, lowercase, a number, and a special character.';
+    }
+    return null;
+}
+
+/**
+ * Resolve the password hash column in the `users` table, migrating legacy
+ * `pin_hash` to `password_hash` when possible so both fresh and existing DBs work.
+ */
+function resolveUserPasswordColumn(PDO $pdo): string
+{
+    static $cachedCol = null;
+    if ($cachedCol !== null) {
+        return $cachedCol;
+    }
+
+    try {
+        $cols = $pdo->query('SHOW COLUMNS FROM users')->fetchAll(PDO::FETCH_COLUMN);
+        if (in_array('password_hash', $cols, true)) {
+            $cachedCol = 'password_hash';
+            return $cachedCol;
+        }
+        if (in_array('pin_hash', $cols, true)) {
+            try {
+                $pdo->exec('ALTER TABLE users CHANGE COLUMN pin_hash password_hash VARCHAR(255) NOT NULL');
+                $cachedCol = 'password_hash';
+                return $cachedCol;
+            } catch (Throwable $e) {
+                $cachedCol = 'pin_hash';
+                return $cachedCol;
+            }
+        }
+    } catch (Throwable $e) {}
+
+    $cachedCol = 'password_hash';
+    return $cachedCol;
 }
 
 

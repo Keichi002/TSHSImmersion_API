@@ -21,17 +21,18 @@ try {
 
     $input = getJsonInput();
     $rawUsername = trim($input['username'] ?? ($input['accountIdentifier'] ?? ($input['account_identifier'] ?? '')));
-    $pin = trim($input['pin'] ?? ($input['password'] ?? ''));
+    $password = trim($input['password'] ?? '');
 
     if (checkLoginRateLimit($rawUsername)) {
         jsonError('Too many login attempts. Please wait 5 minutes before trying again.', 429);
     }
 
-    if ($rawUsername === '' || $pin === '') {
-        jsonError('Username/Email and PIN are required.');
+    if ($rawUsername === '' || $password === '') {
+        jsonError('Username/Email and password are required.');
     }
 
     $pdo = getConnection();
+    $pwCol = resolveUserPasswordColumn($pdo);
 
     $stmt = $pdo->prepare('
         SELECT * FROM users 
@@ -71,14 +72,15 @@ try {
 
     $username = $row['username'];
 
-    $isPinValid = password_verify($pin, $row['pin_hash']);
+    $storedHash = (string)($row[$pwCol] ?? ($row['password_hash'] ?? ($row['pin_hash'] ?? '')));
+    $isPasswordValid = $storedHash !== '' && password_verify($password, $storedHash);
 
-    if (!$isPinValid) {
+    if (!$isPasswordValid) {
         recordFailedLoginAttempt($rawUsername);
         if ($username !== $rawUsername) {
             recordFailedLoginAttempt($username);
         }
-        logAudit($pdo, $username, (int) $row['id'], 'Login Attempt', 'auth', null, 'failed', 'Invalid PIN or password');
+        logAudit($pdo, $username, (int) $row['id'], 'Login Attempt', 'auth', null, 'failed', 'Invalid password');
         jsonError('Invalid login credentials.');
     }
 

@@ -578,7 +578,7 @@ CREATE TABLE `users` (
   `photo` longtext DEFAULT NULL,
   `role` enum('admin','teacher','student','supervisor') NOT NULL,
   `company_assignment` varchar(255) DEFAULT NULL,
-  `pin_hash` varchar(255) NOT NULL,
+  `password_hash` varchar(255) NOT NULL,
   `status` enum('active','inactive','suspended') NOT NULL DEFAULT 'active',
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
