@@ -1923,14 +1923,15 @@ function resolveDeploymentParticipant(PDO $pdo, array $input, string $prefix): a
 }
 
 /**
- * Verify that a student account has been deployed with an active partner company,
- * workplace supervisor, and teacher monitor before permitting login.
+ * Verify that if a student account is already deployed to a partner company, it also
+ * has an assigned workplace supervisor and teacher monitor before permitting login.
+ * Undeployed students are allowed to log in so they can submit pre-immersion documents first.
  * Returns null if eligible, or an error message explaining why login is blocked.
  */
 function evaluateStudentLoginDeploymentEligibility(PDO $pdo, ?array $spRow, ?array $userRow = null): ?string
 {
     if (!$spRow) {
-        return 'Access denied: Your account cannot log in yet because you have not been deployed to a partner host company with an assigned workplace supervisor and teacher monitor.';
+        return null;
     }
 
     $placementStatus = strtolower(trim((string) ($spRow['placement_status'] ?? '')));
@@ -1975,8 +1976,9 @@ function evaluateStudentLoginDeploymentEligibility(PDO $pdo, ?array $spRow, ?arr
         } catch (Throwable $e) {}
     }
 
+    // Allow undeployed students to log in so they can submit clearance documents first
     if (!$hasCompany) {
-        return 'Access denied: You cannot log in until your teacher adviser deploys you to a partner host company with an assigned workplace supervisor and teacher monitor.';
+        return null;
     }
     if (!$hasSupervisor && !$hasMonitor) {
         return 'Access denied: You cannot log in because your deployment is missing an assigned workplace supervisor and teacher monitor. Please contact your teacher adviser.';

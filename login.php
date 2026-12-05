@@ -162,7 +162,7 @@ try {
 
         $deploymentBlockReason = evaluateStudentLoginDeploymentEligibility($pdo, $spRow, $row);
         if ($deploymentBlockReason !== null) {
-            logAudit($pdo, $username, (int) $row['id'], 'Login Blocked - Undeployed', 'auth', null, 'blocked', $deploymentBlockReason);
+            logAudit($pdo, $username, (int) $row['id'], 'Login Blocked - Incomplete Deployment', 'auth', null, 'blocked', $deploymentBlockReason);
             jsonError($deploymentBlockReason, 403);
         }
     }
