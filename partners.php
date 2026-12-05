@@ -66,6 +66,7 @@ try {
             jsonSuccess($supRows);
         }
         if (isset($_GET['id'])) {
+            reconcileAcknowledgedPartnerMoas($pdo);
             $stmt = $pdo->prepare('
                 SELECT p.*, 
                        COUNT(sp.id) as slots_taken,
@@ -87,6 +88,7 @@ try {
             jsonSuccess(mapPartnerRow($row));
         }
 
+        reconcileAcknowledgedPartnerMoas($pdo);
         $includeInactive = isset($_GET['include_inactive']) && ($_GET['include_inactive'] === '1' || $_GET['include_inactive'] === 'true');
         $query = '
             SELECT p.*, 

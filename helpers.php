@@ -2142,4 +2142,62 @@ function serializeCompanyAssignments($raw, bool $applyTitleCase = true): ?string
     return json_encode(array_values($items), JSON_UNESCAPED_UNICODE);
 }
 
+/**
+ * Promote a partner's MOA status from pending/empty to active once a supervisor
+ * (or admin) acknowledges an MOA submission for that partner.
+ */
+function activatePartnerOnMoaAcknowledged(PDO $pdo, int $partnerId = 0, string $companyName = ''): bool
+{
+    $cleanName = trim($companyName);
+    if ($partnerId <= 0 && $cleanName === '') {
+        return false;
+    }
+    try {
+        $stmt = $pdo->prepare("
+            UPDATE partners
+               SET moa_status = 'active',
+                   date_signed = COALESCE(date_signed, CURRENT_DATE)
+             WHERE (
+                   (? > 0 AND id = ?)
+                   OR (? != '' AND LOWER(TRIM(company_name)) = LOWER(TRIM(?)))
+               )
+               AND LOWER(TRIM(COALESCE(moa_status, 'pending'))) IN ('pending', '')
+        ");
+        $stmt->execute([$partnerId, $partnerId, $cleanName, $cleanName]);
+        return $stmt->rowCount() > 0;
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
+/**
+ * Heal any partner rows still marked pending even though an MOA submission
+ * for them has been acknowledged/received more recently than the partner update.
+ */
+function reconcileAcknowledgedPartnerMoas(PDO $pdo): int
+{
+    try {
+        $stmt = $pdo->query("
+            UPDATE partners
+               SET moa_status = 'active',
+                   date_signed = COALESCE(date_signed, CURRENT_DATE)
+             WHERE LOWER(TRIM(COALESCE(moa_status, 'pending'))) IN ('pending', '')
+               AND EXISTS (
+                   SELECT 1
+                     FROM moa_submissions ms
+                    WHERE (
+                          ms.partner_id = partners.id
+                          OR LOWER(TRIM(ms.company_name)) = LOWER(TRIM(partners.company_name))
+                      )
+                      AND LOWER(TRIM(COALESCE(ms.status, ''))) = 'received'
+                      AND ms.received_at IS NOT NULL
+                      AND (partners.updated_at IS NULL OR ms.received_at >= partners.updated_at)
+               )
+        ");
+        return $stmt ? $stmt->rowCount() : 0;
+    } catch (Throwable $e) {
+        return 0;
+    }
+}
+
 

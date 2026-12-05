@@ -384,6 +384,8 @@ try {
         $isTeacher = !$isMonitor && in_array($dbRole, ['teacher', 'adviser', 'coordinator'], true);
         $isScopedMonitorRole = ($isMonitor || $isTeacher);
 
+        reconcileAcknowledgedPartnerMoas($pdo);
+
         $allPartnersStmt = $pdo->query('SELECT * FROM partners WHERE is_active = 1 ORDER BY company_name ASC');
         $allPartners = array_map('mapPartnerRow', $allPartnersStmt->fetchAll(PDO::FETCH_ASSOC));
 
@@ -666,10 +668,15 @@ try {
             }
         }
 
+        $partnerId = (int) ($existing['partner_id'] ?? 0);
+        $companyName = (string) ($existing['company_name'] ?? '');
+
         if ($existing['status'] === 'received') {
+            $partnerActivated = activatePartnerOnMoaAcknowledged($pdo, $partnerId, $companyName);
             jsonSuccess([
-                'submission'      => mapMoaSubmissionRow($existing),
-                'alreadyReceived' => true,
+                'submission'          => mapMoaSubmissionRow($existing),
+                'alreadyReceived'     => true,
+                'partnerMoaActivated' => $partnerActivated,
             ]);
         }
 
@@ -693,6 +700,8 @@ try {
             $remarks !== '' ? $remarks : null,
             $subId,
         ]);
+
+        $partnerActivated = activatePartnerOnMoaAcknowledged($pdo, $partnerId, $companyName);
 
         // Notify the sender (Teacher or Teacher Monitor) that supervisor received the MOA
         $notifiedSender = null;
@@ -744,8 +753,9 @@ try {
         $getStmt = $pdo->prepare('SELECT * FROM moa_submissions WHERE id = ? LIMIT 1');
         $getStmt->execute([$subId]);
         jsonSuccess([
-            'submission'     => mapMoaSubmissionRow($getStmt->fetch(PDO::FETCH_ASSOC)),
-            'notifiedSender' => $notifiedSender,
+            'submission'          => mapMoaSubmissionRow($getStmt->fetch(PDO::FETCH_ASSOC)),
+            'notifiedSender'      => $notifiedSender,
+            'partnerMoaActivated' => $partnerActivated,
         ]);
     }
 
