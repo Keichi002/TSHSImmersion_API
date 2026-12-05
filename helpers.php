@@ -1993,4 +1993,81 @@ function evaluateStudentLoginDeploymentEligibility(PDO $pdo, ?array $spRow, ?arr
     return null;
 }
 
+/**
+ * When a student is deployed/assigned to a supervisor, notify that supervisor
+ * if the student has already submitted their Student Information Sheet.
+ */
+function notifySupervisorInfoSheetOnDeploy(
+    PDO $pdo,
+    int $spId,
+    string $studentName,
+    string $company = '',
+    ?int $supervisorId = null,
+    ?string $supervisorUsername = null
+): void {
+    try {
+        if ($spId <= 0) {
+            return;
+        }
+        $supUser = trim((string) ($supervisorUsername ?? ''));
+        if ($supUser === '' && $supervisorId && $supervisorId > 0) {
+            $uStmt = $pdo->prepare("SELECT username FROM users WHERE id = ? AND role = 'supervisor' AND status = 'active' LIMIT 1");
+            $uStmt->execute([$supervisorId]);
+            $supUser = trim((string) ($uStmt->fetchColumn() ?: ''));
+        }
+        if ($supUser === '') {
+            return;
+        }
+
+        $displayName = trim($studentName);
+        if ($displayName === '') {
+            $nStmt = $pdo->prepare('SELECT full_name FROM student_profiles WHERE id = ? LIMIT 1');
+            $nStmt->execute([$spId]);
+            $displayName = trim((string) ($nStmt->fetchColumn() ?: 'Student Intern'));
+        }
+
+        $sisCheck = $pdo->prepare('
+            SELECT sis.id FROM student_information_sheets sis
+            LEFT JOIN student_profiles sp ON sp.id = sis.student_id
+            WHERE sis.student_id = ?
+               OR (? != "" AND LOWER(TRIM(sp.full_name)) = LOWER(TRIM(?)))
+               OR (? != "" AND LOWER(TRIM(sis.name)) = LOWER(TRIM(?)))
+            ORDER BY sis.id DESC
+            LIMIT 1
+        ');
+        $sisCheck->execute([$spId, $displayName, $displayName, $displayName, $displayName]);
+        if (!$sisCheck->fetchColumn()) {
+            return;
+        }
+
+        // Ensure canonical username casing from users table
+        $canonStmt = $pdo->prepare("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' AND LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1");
+        $canonStmt->execute([$supUser]);
+        $canonUser = trim((string) ($canonStmt->fetchColumn() ?: $supUser));
+
+        $dupStmt = $pdo->prepare("
+            SELECT id FROM notifications
+            WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))
+              AND LOWER(TRIM(role)) = 'supervisor'
+              AND type = 'student_info_sheet_submitted'
+              AND related_id = ?
+            LIMIT 1
+        ");
+        $dupStmt->execute([$canonUser, (string) $spId]);
+        if ($dupStmt->fetchColumn()) {
+            return;
+        }
+
+        createNotification(
+            $pdo,
+            $canonUser,
+            'supervisor',
+            'student_info_sheet_submitted',
+            'Trainee Information Sheet Available',
+            "Trainee {$displayName}" . ($company !== '' ? " ({$company})" : '') . " has submitted their Student Information Sheet.",
+            $spId
+        );
+    } catch (Throwable $e) {}
+}
+
 

@@ -844,6 +844,16 @@ try {
 
                     $deployedCount++;
                     $deployedList[] = ['profileId' => $spId, 'userId' => $sUserId, 'name' => $sFullName];
+                    if ($spId > 0) {
+                        notifySupervisorInfoSheetOnDeploy(
+                            $pdo,
+                            (int)$spId,
+                            (string)$sFullName,
+                            (string)$targetCompany,
+                            $supervisorId ? (int)$supervisorId : null,
+                            $supervisorUsername ?: null
+                        );
+                    }
                 }
 
                 $pdo->commit();
@@ -1248,6 +1258,14 @@ try {
                     $saIns->execute([$targetId, $fullName ?: ($existing['full_name'] ?? 'Student'), $partnerIdToSet, $company, $teacherId ?: null, $teacherName ?: 'Coordinator', $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername]);
                 }
             } catch (Throwable $e) {}
+            notifySupervisorInfoSheetOnDeploy(
+                $pdo,
+                (int)$targetId,
+                (string)($fullName ?: ($existing['full_name'] ?? '')),
+                (string)$company,
+                $supervisorId ? (int)$supervisorId : null,
+                $supervisorUsername ?: null
+            );
         } elseif ($company === null && $hasCompanyField) {
             try {
                 $saUpd = $pdo->prepare('UPDATE student_assignments SET status = "withdrawn", supervisor_id = NULL, supervisor_username = NULL, supervisor_name = NULL, updated_at = NOW() WHERE student_id = ? AND status IN ("assigned","active")');
