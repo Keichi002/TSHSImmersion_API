@@ -1093,6 +1093,9 @@ try {
             $companyAssignment = formatFormalTitleCase($input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? '')));
         }
 
+        if ($role === 'monitor' && $companyAssignment === '') {
+            jsonError('At least one Partner Host Company Assignment is required for Teacher Monitor accounts.', 400, ['field' => 'companyAssignment']);
+        }
         if ($role === 'supervisor') {
             if ($companyAssignment === '') {
                 jsonError('Company Assignment is required for Supervisor accounts.');
@@ -1508,6 +1511,9 @@ try {
             $companyAssignment = $existing['company_assignment'] ?? null;
         }
 
+        if ($role === 'monitor' && ($companyAssignment === null || trim((string)$companyAssignment) === '')) {
+            jsonError('At least one Partner Host Company Assignment is required for Teacher Monitor accounts.', 400, ['field' => 'companyAssignment']);
+        }
         if ($role === 'supervisor' && !empty($companyAssignment)) {
             $supCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role = "supervisor" AND company_assignment = ? AND status = "active" AND id != ?');
             $supCheck->execute([$companyAssignment, $id]);
