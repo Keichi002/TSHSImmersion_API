@@ -92,9 +92,9 @@ try {
     $sessionData = mapUserRow($row);
 
     if (strtolower($row['role']) === 'student') {
+        $spRow = null;
         try {
             $userId = (int)$row['id'];
-            $spRow = null;
             if ($userId > 0) {
                 $spStmt = $pdo->prepare('SELECT * FROM student_profiles WHERE user_id = ? ORDER BY id DESC LIMIT 1');
                 $spStmt->execute([$userId]);
@@ -142,6 +142,12 @@ try {
                 $sessionData['teacherName']       = $spRow['teacher_name'] ?? null;
                 $sessionData['coordinator']       = $spRow['teacher_name'] ?? null;
                 $sessionData['teacherAdviser']    = $spRow['teacher_name'] ?? null;
+                $sessionData['supervisorId']      = !empty($spRow['supervisor_id']) ? (int)$spRow['supervisor_id'] : null;
+                $sessionData['supervisorUsername'] = $spRow['supervisor_username'] ?? null;
+                $sessionData['supervisorName']    = $spRow['supervisor_name'] ?? null;
+                $sessionData['monitorId']         = !empty($spRow['monitor_id']) ? (int)$spRow['monitor_id'] : null;
+                $sessionData['monitorUsername']   = $spRow['monitor_username'] ?? null;
+                $sessionData['monitorName']       = $spRow['monitor_name'] ?? null;
                 $sessionData['photo']             = !empty($spRow['photo']) ? $spRow['photo'] : (!empty($row['photo']) ? $row['photo'] : (!empty($spRow['face_photo']) ? $spRow['face_photo'] : null));
                 $sessionData['face_photo']        = !empty($spRow['face_photo']) ? $spRow['face_photo'] : null;
                 $sessionData['facePhoto']         = !empty($spRow['face_photo']) ? $spRow['face_photo'] : null;
@@ -152,6 +158,12 @@ try {
             }
         } catch (Throwable $e) {
             
+        }
+
+        $deploymentBlockReason = evaluateStudentLoginDeploymentEligibility($pdo, $spRow, $row);
+        if ($deploymentBlockReason !== null) {
+            logAudit($pdo, $username, (int) $row['id'], 'Login Blocked - Undeployed', 'auth', null, 'blocked', $deploymentBlockReason);
+            jsonError($deploymentBlockReason, 403);
         }
     }
 

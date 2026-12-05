@@ -724,15 +724,31 @@ try {
                 jsonError('Please select at least one student to deploy.', 400);
             }
             $company = trim($input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? '')));
-            if ($company === '' || $company === '__UNASSIGN__') {
+            if ($company === '' || $company === '__UNASSIGN__' || !isMeaningfulAssignmentValue($company)) {
                 jsonError('Host company assignment is required for bulk deployment.', 400);
             }
-            $targetCompany = ($company === '__UNASSIGN__') ? null : $company;
-            $supervisorId = !empty($input['supervisorId']) ? (int)$input['supervisorId'] : null;
-            $supervisorName = !empty($input['supervisorName']) ? trim($input['supervisorName']) : null;
-            $monitorId = !empty($input['monitorId']) ? (int)$input['monitorId'] : null;
-            $monitorName = !empty($input['monitorName']) ? trim($input['monitorName']) : null;
-            $placementStatus = ($targetCompany === null) ? 'unassigned' : 'assigned';
+            $targetCompany = $company;
+            $supervisor = resolveDeploymentParticipant($pdo, $input, 'supervisor');
+            $monitor = resolveDeploymentParticipant($pdo, $input, 'monitor');
+
+            if (!$supervisor['assigned']) {
+                jsonError('Please select a workplace supervisor before deploying students.', 400);
+            }
+            if (!$monitor['assigned']) {
+                jsonError('Please select a teacher monitor before deploying students.', 400);
+            }
+
+            $supervisorId = $supervisor['id'];
+            $supervisorUsername = $supervisor['username'];
+            $supervisorName = $supervisor['name'];
+            $monitorId = $monitor['id'];
+            $monitorUsername = $monitor['username'];
+            $monitorName = $monitor['name'];
+            $placementStatus = 'assigned';
+
+            $actor = actorFromRequest($input);
+            $coordinatorId = isset($actor['id']) && (int)$actor['id'] > 0 ? (int)$actor['id'] : null;
+            $coordinatorName = trim((string)($input['teacherName'] ?? ($actor['fullName'] ?? ($actor['name'] ?? ($actor['username'] ?? 'Coordinator')))));
 
             // Find partner_id if partner exists with this name
             $partnerId = null;
@@ -783,8 +799,10 @@ try {
                             SET company_assignment = ?,
                                 partner_id = COALESCE(?, partner_id),
                                 supervisor_id = ?,
+                                supervisor_username = ?,
                                 supervisor_name = ?,
                                 monitor_id = ?,
+                                monitor_username = ?,
                                 monitor_name = ?,
                                 placement_status = ?,
                                 updated_at = NOW()
@@ -794,12 +812,27 @@ try {
                             $targetCompany,
                             $partnerId,
                             $supervisorId,
+                            $supervisorUsername,
                             $supervisorName,
                             $monitorId,
+                            $monitorUsername,
                             $monitorName,
                             $placementStatus,
                             $spId
                         ]);
+
+                        try {
+                            $saCheck = $pdo->prepare('SELECT id FROM student_assignments WHERE student_id = ? ORDER BY id DESC LIMIT 1');
+                            $saCheck->execute([$spId]);
+                            $existingSaId = $saCheck->fetchColumn();
+                            if ($existingSaId) {
+                                $saUpd = $pdo->prepare('UPDATE student_assignments SET partner_id = ?, partner_name = ?, supervisor_id = ?, supervisor_username = ?, supervisor_name = ?, monitor_id = ?, monitor_username = ?, status = "assigned", updated_at = NOW() WHERE id = ?');
+                                $saUpd->execute([$partnerId, $targetCompany, $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername, $existingSaId]);
+                            } else {
+                                $saIns = $pdo->prepare('INSERT INTO student_assignments (student_id, student_name, partner_id, partner_name, coordinator_id, coordinator_name, supervisor_id, supervisor_username, supervisor_name, monitor_id, monitor_username, status, assigned_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "assigned", CURDATE())');
+                                $saIns->execute([$spId, $sFullName ?: 'Student', $partnerId, $targetCompany, $coordinatorId, $coordinatorName ?: 'Coordinator', $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername]);
+                            }
+                        } catch (Throwable $saErr) {}
                     }
 
                     // Also update users table if linked
@@ -1074,23 +1107,11 @@ try {
             $placementStatusToSet = 'unassigned';
         }
 
-        $hasSupervisorField = array_key_exists('supervisor_id', $input) || array_key_exists('supervisorId', $input) || array_key_exists('supervisorName', $input) || array_key_exists('supervisor_name', $input);
-        $supervisorId = isset($input['supervisorId']) ? (int)$input['supervisorId'] : (isset($input['supervisor_id']) ? (int)$input['supervisor_id'] : null);
-        if ($supervisorId <= 0) $supervisorId = null;
-        $supervisorUsername = trim($input['supervisorUsername'] ?? ($input['supervisor_username'] ?? ''));
-        $supervisorName = trim($input['supervisorName'] ?? ($input['supervisor_name'] ?? ''));
-
-        if ($supervisorId && (empty($supervisorUsername) || empty($supervisorName))) {
-            try {
-                $supUStmt = $pdo->prepare('SELECT id, username, full_name FROM users WHERE id = ? LIMIT 1');
-                $supUStmt->execute([$supervisorId]);
-                $supURow = $supUStmt->fetch(PDO::FETCH_ASSOC);
-                if ($supURow) {
-                    if (empty($supervisorUsername)) $supervisorUsername = $supURow['username'];
-                    if (empty($supervisorName)) $supervisorName = $supURow['full_name'];
-                }
-            } catch (Throwable $e) {}
-        }
+        $hasSupervisorField = array_key_exists('supervisor_id', $input) || array_key_exists('supervisorId', $input) || array_key_exists('supervisorUsername', $input) || array_key_exists('supervisor_username', $input) || array_key_exists('supervisorName', $input) || array_key_exists('supervisor_name', $input);
+        $supervisor = resolveDeploymentParticipant($pdo, $input, 'supervisor');
+        $supervisorId = $supervisor['id'];
+        $supervisorUsername = $supervisor['username'] ?? '';
+        $supervisorName = $supervisor['name'] ?? '';
 
         if ($company === null) {
             $supervisorId = null;
@@ -1099,22 +1120,36 @@ try {
             $hasSupervisorField = true;
         }
 
-        $hasMonitorField = array_key_exists('monitor_id', $input) || array_key_exists('monitorId', $input) || array_key_exists('monitorName', $input) || array_key_exists('monitor_name', $input) || array_key_exists('teacherMonitor', $input);
-        $monitorId = isset($input['monitorId']) ? (int)$input['monitorId'] : (isset($input['monitor_id']) ? (int)$input['monitor_id'] : null);
-        if ($monitorId <= 0) $monitorId = null;
-        $monitorUsername = trim($input['monitorUsername'] ?? ($input['monitor_username'] ?? ''));
-        $monitorName = trim($input['monitorName'] ?? ($input['monitor_name'] ?? ''));
+        $hasMonitorField = array_key_exists('monitor_id', $input) || array_key_exists('monitorId', $input) || array_key_exists('monitorUsername', $input) || array_key_exists('monitor_username', $input) || array_key_exists('monitorName', $input) || array_key_exists('monitor_name', $input) || array_key_exists('teacherMonitor', $input);
+        $monitor = resolveDeploymentParticipant($pdo, $input, 'monitor');
+        $monitorId = $monitor['id'];
+        $monitorUsername = $monitor['username'] ?? '';
+        $monitorName = $monitor['name'] ?? '';
 
-        if ($monitorId && (empty($monitorUsername) || empty($monitorName))) {
-            try {
-                $monUStmt = $pdo->prepare('SELECT id, username, full_name FROM users WHERE id = ? LIMIT 1');
-                $monUStmt->execute([$monitorId]);
-                $monURow = $monUStmt->fetch(PDO::FETCH_ASSOC);
-                if ($monURow) {
-                    if (empty($monitorUsername)) $monitorUsername = $monURow['username'];
-                    if (empty($monitorName)) $monitorName = $monURow['full_name'];
-                }
-            } catch (Throwable $e) {}
+        $isDeployAction = (!empty($input['action']) && $input['action'] === 'deploy');
+        if ($isDeployAction && $effectiveRole !== 'student') {
+            if (!isMeaningfulAssignmentValue($company)) {
+                jsonError('Please select an accredited partner industry before deploying the student.', 400);
+            }
+            if (!$supervisor['assigned']) {
+                jsonError('Please select a workplace supervisor before deploying the student.', 400);
+            }
+            if (!$monitor['assigned']) {
+                jsonError('Please select a teacher monitor before deploying the student.', 400);
+            }
+            $hasSupervisorField = true;
+            $hasMonitorField = true;
+        } elseif ($effectiveRole !== 'student' && $hasCompanyField && isMeaningfulAssignmentValue($company) && strcasecmp($company, trim((string)($existing['company_assignment'] ?? ''))) !== 0) {
+            $existingSupOk = !empty($existing['supervisor_id']) || isMeaningfulAssignmentValue($existing['supervisor_username'] ?? '') || isMeaningfulAssignmentValue($existing['supervisor_name'] ?? '');
+            $existingMonOk = !empty($existing['monitor_id']) || isMeaningfulAssignmentValue($existing['monitor_username'] ?? '') || isMeaningfulAssignmentValue($existing['monitor_name'] ?? '');
+            $effectiveSupOk = $hasSupervisorField ? $supervisor['assigned'] : $existingSupOk;
+            $effectiveMonOk = $hasMonitorField ? $monitor['assigned'] : $existingMonOk;
+            if (!$effectiveSupOk) {
+                jsonError('Please select a workplace supervisor before deploying the student.', 400);
+            }
+            if (!$effectiveMonOk) {
+                jsonError('Please select a teacher monitor before deploying the student.', 400);
+            }
         }
 
         $upd = $pdo->prepare('

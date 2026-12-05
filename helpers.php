@@ -1851,4 +1851,144 @@ function resolveUserPasswordColumn(PDO $pdo): string
     return $cachedCol;
 }
 
+/**
+ * Determine whether a deployment field (company, supervisor, monitor) holds a real value
+ * rather than blank or a UI placeholder such as "Unassigned" or "-- No Teacher Monitor --".
+ */
+function isMeaningfulAssignmentValue(?string $value): bool
+{
+    $trimmed = trim((string) ($value ?? ''));
+    if ($trimmed === '' || strpos($trimmed, '--') === 0) {
+        return false;
+    }
+
+    $placeholders = [
+        'not assigned',
+        'unassigned',
+        'none',
+        'null',
+        'n/a',
+        'na',
+        '-',
+        '—',
+    ];
+    return !in_array(strtolower($trimmed), $placeholders, true);
+}
+
+/**
+ * Resolve supervisor or monitor assignment fields (camelCase / snake_case) and hydrate
+ * missing username/full_name from the `users` table when an ID is supplied.
+ */
+function resolveDeploymentParticipant(PDO $pdo, array $input, string $prefix): array
+{
+    $camelId = $prefix . 'Id';
+    $snakeId = $prefix . '_id';
+    $camelUser = $prefix . 'Username';
+    $snakeUser = $prefix . '_username';
+    $camelName = $prefix . 'Name';
+    $snakeName = $prefix . '_name';
+
+    $idVal = isset($input[$camelId]) ? (int) $input[$camelId] : (isset($input[$snakeId]) ? (int) $input[$snakeId] : 0);
+    $id = $idVal > 0 ? $idVal : null;
+
+    $rawUser = trim((string) ($input[$camelUser] ?? ($input[$snakeUser] ?? '')));
+    $username = isMeaningfulAssignmentValue($rawUser) ? $rawUser : '';
+
+    $rawName = trim((string) ($input[$camelName] ?? ($input[$snakeName] ?? '')));
+    $name = isMeaningfulAssignmentValue($rawName) ? $rawName : '';
+
+    if ($id !== null && ($username === '' || $name === '')) {
+        try {
+            $stmt = $pdo->prepare('SELECT id, username, full_name FROM users WHERE id = ? LIMIT 1');
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($row) {
+                if ($username === '' && isMeaningfulAssignmentValue($row['username'] ?? '')) {
+                    $username = trim((string) $row['username']);
+                }
+                if ($name === '' && isMeaningfulAssignmentValue($row['full_name'] ?? '')) {
+                    $name = trim((string) $row['full_name']);
+                }
+            }
+        } catch (Throwable $e) {}
+    }
+
+    $assigned = ($id !== null || $username !== '' || $name !== '');
+    return [
+        'id'       => $id,
+        'username' => $username !== '' ? $username : null,
+        'name'     => $name !== '' ? $name : null,
+        'assigned' => $assigned,
+    ];
+}
+
+/**
+ * Verify that a student account has been deployed with an active partner company,
+ * workplace supervisor, and teacher monitor before permitting login.
+ * Returns null if eligible, or an error message explaining why login is blocked.
+ */
+function evaluateStudentLoginDeploymentEligibility(PDO $pdo, ?array $spRow, ?array $userRow = null): ?string
+{
+    if (!$spRow) {
+        return 'Access denied: Your account cannot log in yet because you have not been deployed to a partner host company with an assigned workplace supervisor and teacher monitor.';
+    }
+
+    $placementStatus = strtolower(trim((string) ($spRow['placement_status'] ?? '')));
+    $hasCompany = isMeaningfulAssignmentValue($spRow['company_assignment'] ?? '') && $placementStatus !== 'unassigned';
+
+    $hasSupervisor = (!empty($spRow['supervisor_id']) && (int) $spRow['supervisor_id'] > 0)
+        || isMeaningfulAssignmentValue($spRow['supervisor_username'] ?? '')
+        || isMeaningfulAssignmentValue($spRow['supervisor_name'] ?? '');
+
+    $hasMonitor = (!empty($spRow['monitor_id']) && (int) $spRow['monitor_id'] > 0)
+        || isMeaningfulAssignmentValue($spRow['monitor_username'] ?? '')
+        || isMeaningfulAssignmentValue($spRow['monitor_name'] ?? '');
+
+    if ((!$hasCompany || !$hasSupervisor || !$hasMonitor) && !empty($spRow['id'])) {
+        try {
+            $saStmt = $pdo->prepare(
+                'SELECT partner_name, supervisor_id, supervisor_username, supervisor_name, monitor_id, monitor_username, status
+                 FROM student_assignments
+                 WHERE student_id = ? AND status IN ("assigned", "active")
+                 ORDER BY id DESC LIMIT 1'
+            );
+            $saStmt->execute([(int) $spRow['id']]);
+            $saRow = $saStmt->fetch(PDO::FETCH_ASSOC);
+            if ($saRow) {
+                if (!$hasCompany && isMeaningfulAssignmentValue($saRow['partner_name'] ?? '')) {
+                    $hasCompany = true;
+                }
+                if (!$hasSupervisor && (
+                    (!empty($saRow['supervisor_id']) && (int) $saRow['supervisor_id'] > 0)
+                    || isMeaningfulAssignmentValue($saRow['supervisor_username'] ?? '')
+                    || isMeaningfulAssignmentValue($saRow['supervisor_name'] ?? '')
+                )) {
+                    $hasSupervisor = true;
+                }
+                if (!$hasMonitor && (
+                    (!empty($saRow['monitor_id']) && (int) $saRow['monitor_id'] > 0)
+                    || isMeaningfulAssignmentValue($saRow['monitor_username'] ?? '')
+                )) {
+                    $hasMonitor = true;
+                }
+            }
+        } catch (Throwable $e) {}
+    }
+
+    if (!$hasCompany) {
+        return 'Access denied: You cannot log in until your teacher adviser deploys you to a partner host company with an assigned workplace supervisor and teacher monitor.';
+    }
+    if (!$hasSupervisor && !$hasMonitor) {
+        return 'Access denied: You cannot log in because your deployment is missing an assigned workplace supervisor and teacher monitor. Please contact your teacher adviser.';
+    }
+    if (!$hasSupervisor) {
+        return 'Access denied: You cannot log in because no workplace supervisor is assigned to your deployment yet. Please contact your teacher adviser.';
+    }
+    if (!$hasMonitor) {
+        return 'Access denied: You cannot log in because no teacher monitor is assigned to your deployment yet. Please contact your teacher adviser.';
+    }
+
+    return null;
+}
+
 
