@@ -46,22 +46,75 @@ try {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     ");
 
+    foreach ([
+        "ALTER TABLE student_information_sheets ADD COLUMN age INT NULL AFTER date_of_birth",
+        "ALTER TABLE student_information_sheets ADD COLUMN sex VARCHAR(20) NULL AFTER place_of_birth",
+        "ALTER TABLE student_information_sheets ADD COLUMN civil_status VARCHAR(50) NULL AFTER sex"
+    ] as $colSql) {
+        try { $pdo->exec($colSql); } catch (Throwable $e) {}
+    }
+
     $method = $_SERVER['REQUEST_METHOD'];
     $sessionUser = getCurrentUserSession();
     $input = getJsonInput();
     $actor = actorFromRequest($input);
 
-    $effectiveRole = strtolower($sessionUser['role'] ?? $actor['role'] ?? '');
-    $effectiveUsername = trim($sessionUser['username'] ?? $actor['username'] ?? '');
-    $effectiveUserId = (int)($sessionUser['id'] ?? $actor['userId'] ?? 0);
+    $rawEffRole = strtolower(trim((string)($sessionUser['role'] ?? $actor['role'] ?? '')));
+    $rawEffUser = trim((string)($sessionUser['username'] ?? $actor['username'] ?? ''));
+    $effectiveRole = ($rawEffRole === 'guest') ? '' : $rawEffRole;
+    $effectiveUsername = (strtolower($rawEffUser) === 'guest') ? '' : $rawEffUser;
+    $effectiveUserId = (int)($sessionUser['id'] ?? $actor['userId'] ?? ($input['userId'] ?? ($input['user_id'] ?? ($_GET['userId'] ?? ($_GET['user_id'] ?? 0)))));
+    $effectiveEmail = trim((string)($sessionUser['email'] ?? ($input['actorEmail'] ?? ($input['email_address'] ?? ($input['email'] ?? ($_GET['email'] ?? ''))))));
+    $effectiveFullName = trim((string)($sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? '')));
 
-    $resolveProfileId = function() use ($pdo, $sessionUser, $effectiveRole, $effectiveUsername, $effectiveUserId, $input): ?int {
-        $rawStudent = trim((string)($_GET['studentId'] ?? ($_GET['student_id'] ?? ($_GET['username'] ?? ($_GET['studentUsername'] ?? ($_GET['name'] ?? ($_GET['studentName'] ?? ($_GET['student_name'] ?? ($input['studentId'] ?? ($input['student_id'] ?? ($input['username'] ?? '')))))))))));
+    if (($effectiveUserId <= 0 || $effectiveRole === '' || $effectiveEmail === '') && $effectiveUsername !== '') {
+        try {
+            $uLookup = $pdo->prepare('SELECT id, username, role, email, full_name FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+            $uLookup->execute([$effectiveUsername]);
+            $uFound = $uLookup->fetch(PDO::FETCH_ASSOC);
+            if ($uFound) {
+                if ($effectiveUserId <= 0) $effectiveUserId = (int)$uFound['id'];
+                if ($effectiveRole === '') $effectiveRole = strtolower(trim((string)$uFound['role']));
+                if ($effectiveEmail === '') $effectiveEmail = trim((string)($uFound['email'] ?? ''));
+                if ($effectiveFullName === '') $effectiveFullName = trim((string)($uFound['full_name'] ?? ''));
+            }
+        } catch (Throwable $e) {}
+    }
+
+    $normalizeNameTokens = function(string $raw): array {
+        $clean = strtolower(trim(preg_replace('/[^a-zA-Z0-9\s]/', ' ', $raw)));
+        $parts = array_values(array_filter(explode(' ', $clean), function($p) {
+            return strlen($p) > 1;
+        }));
+        sort($parts);
+        return $parts;
+    };
+
+    $resolveProfileId = function() use ($pdo, $sessionUser, $effectiveRole, $effectiveUsername, $effectiveUserId, $effectiveEmail, $effectiveFullName, $input, $method, $normalizeNameTokens): ?int {
+        $rawStudent = trim((string)($_GET['studentId'] ?? ($_GET['student_id'] ?? ($_GET['studentUsername'] ?? ($input['studentId'] ?? ($input['student_id'] ?? ($input['studentUsername'] ?? '')))))));
+        if ($rawStudent === '' && $method === 'GET') {
+            $rawStudent = trim((string)($_GET['username'] ?? ($_GET['name'] ?? ($_GET['studentName'] ?? ($_GET['student_name'] ?? '')))));
+        }
         $hintName = trim((string)($_GET['studentName'] ?? ($_GET['student_name'] ?? ($_GET['name'] ?? ($input['studentName'] ?? ($input['name'] ?? ''))))));
         $hintLrn = trim((string)($_GET['lrn'] ?? ($input['lrn'] ?? '')));
-        $hintUsername = trim((string)($_GET['username'] ?? ($_GET['studentUsername'] ?? ($input['username'] ?? ''))));
+        $hintUsername = trim((string)($_GET['username'] ?? ($_GET['studentUsername'] ?? ($input['username'] ?? $effectiveUsername))));
+        if (strtolower($hintUsername) === 'guest') $hintUsername = '';
+        $hintEmail = trim((string)($_GET['email'] ?? ($input['email_address'] ?? ($input['email'] ?? $effectiveEmail))));
 
-        if ($rawStudent !== '') {
+        $lookupByTokenName = function(string $targetName) use ($pdo, $normalizeNameTokens): ?int {
+            $targetTokens = $normalizeNameTokens($targetName);
+            if (count($targetTokens) < 2) return null;
+            $rows = $pdo->query('SELECT id, full_name FROM student_profiles WHERE full_name IS NOT NULL AND full_name != ""')->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($rows as $r) {
+                $rTokens = $normalizeNameTokens((string)$r['full_name']);
+                if (!empty($rTokens) && $rTokens === $targetTokens) {
+                    return (int)$r['id'];
+                }
+            }
+            return null;
+        };
+
+        if ($rawStudent !== '' && strtolower($rawStudent) !== 'guest') {
             $cleanNumeric = preg_replace('/^(st|s)-/i', '', $rawStudent);
             if (ctype_digit($cleanNumeric) && (int)$cleanNumeric > 0) {
                 $numVal = (int)$cleanNumeric;
@@ -93,22 +146,45 @@ try {
             $fLrn = $chkLrn->fetchColumn();
             if ($fLrn) return (int)$fLrn;
         }
+        if ($effectiveUserId > 0 && ($method === 'POST' || $effectiveRole === 'student')) {
+            $chkUid = $pdo->prepare('SELECT id FROM student_profiles WHERE user_id = ? ORDER BY id DESC LIMIT 1');
+            $chkUid->execute([$effectiveUserId]);
+            $fUid = $chkUid->fetchColumn();
+            if ($fUid) return (int)$fUid;
+        }
         if ($hintUsername !== '') {
             $chkUser = $pdo->prepare('SELECT sp.id FROM student_profiles sp LEFT JOIN users u ON u.id = sp.user_id WHERE LOWER(TRIM(u.username)) = LOWER(TRIM(?)) ORDER BY sp.id DESC LIMIT 1');
             $chkUser->execute([$hintUsername]);
             $fUser = $chkUser->fetchColumn();
             if ($fUser) return (int)$fUser;
         }
+        if ($hintEmail !== '') {
+            $chkEmail = $pdo->prepare('SELECT id, user_id FROM student_profiles WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
+            $chkEmail->execute([$hintEmail]);
+            $fEmail = $chkEmail->fetch(PDO::FETCH_ASSOC);
+            if ($fEmail) {
+                if ($effectiveUserId > 0 && $effectiveRole === 'student' && empty($fEmail['user_id'])) {
+                    $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$effectiveUserId, $fEmail['id']]);
+                }
+                return (int)$fEmail['id'];
+            }
+        }
         if ($hintName !== '') {
-            $chkName = $pdo->prepare('SELECT id FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
+            $chkName = $pdo->prepare('SELECT id, user_id FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
             $chkName->execute([$hintName]);
-            $fName = $chkName->fetchColumn();
-            if ($fName) return (int)$fName;
+            $fName = $chkName->fetch(PDO::FETCH_ASSOC);
+            if ($fName) {
+                if ($effectiveUserId > 0 && $effectiveRole === 'student' && empty($fName['user_id'])) {
+                    $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$effectiveUserId, $fName['id']]);
+                }
+                return (int)$fName['id'];
+            }
+            $tokenId = $lookupByTokenName($hintName);
+            if ($tokenId) return $tokenId;
         }
 
-        // Never fall back to the logged-in supervisor/teacher's own ID when inspecting a requested student
-        $hasExplicitTarget = ($rawStudent !== '' || $hintName !== '' || $hintLrn !== '' || $hintUsername !== '');
-        if ($hasExplicitTarget || $effectiveRole !== 'student') {
+        // Never fall back to the logged-in supervisor/teacher's own ID when inspecting another student
+        if ($method === 'GET' && ($effectiveRole !== 'student' || $rawStudent !== '')) {
             return null;
         }
 
@@ -119,16 +195,16 @@ try {
             $spRow = $st->fetch(PDO::FETCH_ASSOC);
         }
 
-        if (!$spRow && !empty($sessionUser['email'])) {
+        if (!$spRow && $effectiveEmail !== '') {
             $st = $pdo->prepare('SELECT id, user_id FROM student_profiles WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
-            $st->execute([$sessionUser['email']]);
+            $st->execute([$effectiveEmail]);
             $spRow = $st->fetch(PDO::FETCH_ASSOC);
             if ($spRow && $effectiveUserId > 0 && empty($spRow['user_id'])) {
                 $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$effectiveUserId, $spRow['id']]);
             }
         }
 
-        if (!$spRow && !empty($effectiveUsername)) {
+        if (!$spRow && $effectiveUsername !== '') {
             $st = $pdo->prepare('
                 SELECT sp.id, sp.user_id FROM student_profiles sp
                 LEFT JOIN users u ON u.email = sp.email
@@ -143,7 +219,7 @@ try {
             }
         }
 
-        $sessionFullName = trim((string)($sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? '')));
+        $sessionFullName = $effectiveFullName !== '' ? $effectiveFullName : $hintName;
         if (!$spRow && $sessionFullName !== '') {
             $st = $pdo->prepare('SELECT id, user_id FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
             $st->execute([$sessionFullName]);
@@ -153,10 +229,10 @@ try {
             }
         }
 
-        if (!$spRow && $effectiveRole === 'student') {
+        if (!$spRow && $effectiveRole === 'student' && ($effectiveUserId > 0 || $effectiveUsername !== '')) {
             $fullName = $sessionFullName !== '' ? $sessionFullName : $effectiveUsername;
-            $email = $sessionUser['email'] ?? "{$effectiveUsername}@tshs.edu.ph";
-            $lrn = $sessionUser['lrn'] ?? ('123' . str_pad((string)$effectiveUserId, 9, '0', STR_PAD_LEFT));
+            $email = $effectiveEmail !== '' ? $effectiveEmail : "{$effectiveUsername}@tshs.edu.ph";
+            $lrn = $sessionUser['lrn'] ?? ($hintLrn !== '' ? $hintLrn : ('123' . str_pad((string)$effectiveUserId, 9, '0', STR_PAD_LEFT)));
             
             $track = $sessionUser['track'] ?? null;
             $section = $sessionUser['section'] ?? null;
@@ -177,44 +253,92 @@ try {
     if ($method === 'GET') {
         $studentProfileId = $resolveProfileId();
         $hintName = trim((string)($_GET['studentName'] ?? ($_GET['student_name'] ?? ($_GET['name'] ?? ''))));
+        $hintEmail = trim((string)($_GET['email'] ?? ''));
+
+        $nonEmptyExpr = "(COALESCE(sis.date_of_birth,'') != '' OR COALESCE(sis.email_address,'') != '' OR COALESCE(sis.cellphone_number,'') != '' OR COALESCE(sis.career_path,'') != '' OR COALESCE(sis.immersion_expectations,'') != '' OR COALESCE(sis.permanent_address,'') != '')";
 
         $sheet = null;
+        $spMeta = [];
         if ($studentProfileId) {
-            $stmt = $pdo->prepare('SELECT * FROM student_information_sheets WHERE student_id = ? LIMIT 1');
-            $stmt->execute([$studentProfileId]);
-            $sheet = $stmt->fetch(PDO::FETCH_ASSOC);
+            $spMetaStmt = $pdo->prepare('
+                SELECT sp.id, sp.user_id, sp.full_name, sp.lrn, sp.email, sp.contact_number,
+                       sp.dob, sp.age, sp.gender, sp.civil_status, sp.place_of_birth, sp.address, sp.guardian,
+                       u.email AS user_email, u.contact_number AS user_contact
+                FROM student_profiles sp
+                LEFT JOIN users u ON u.id = sp.user_id
+                WHERE sp.id = ? LIMIT 1
+            ');
+            $spMetaStmt->execute([$studentProfileId]);
+            $spMeta = $spMetaStmt->fetch(PDO::FETCH_ASSOC) ?: [];
 
-            if (!$sheet) {
-                $spMetaStmt = $pdo->prepare('SELECT user_id, full_name, lrn, email FROM student_profiles WHERE id = ? LIMIT 1');
-                $spMetaStmt->execute([$studentProfileId]);
-                $spMeta = $spMetaStmt->fetch(PDO::FETCH_ASSOC) ?: [];
-                $matchName = trim((string)($spMeta['full_name'] ?? $hintName));
-                $matchUserId = (int)($spMeta['user_id'] ?? 0);
-                $matchLrn = trim((string)($spMeta['lrn'] ?? ''));
-
-                // Fall back across sibling profiles sharing user_id/LRN/name, or matching sheet name directly
-                $fallbackStmt = $pdo->prepare('
-                    SELECT sis.* FROM student_information_sheets sis
-                    LEFT JOIN student_profiles sp ON sp.id = sis.student_id
-                    WHERE (? > 0 AND sp.user_id = ?)
-                       OR (? != "" AND TRIM(sp.lrn) = TRIM(?))
-                       OR (? != "" AND LOWER(TRIM(sp.full_name)) = LOWER(TRIM(?)))
-                       OR (? != "" AND LOWER(TRIM(sis.name)) = LOWER(TRIM(?)))
-                    ORDER BY sis.id DESC
-                    LIMIT 1
-                ');
-                $fallbackStmt->execute([
-                    $matchUserId, $matchUserId,
-                    $matchLrn, $matchLrn,
-                    $matchName, $matchName,
-                    $matchName, $matchName
-                ]);
-                $sheet = $fallbackStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+            $matchName = trim((string)($spMeta['full_name'] ?? $hintName));
+            $matchUserId = (int)($spMeta['user_id'] ?? 0);
+            $matchLrn = trim((string)($spMeta['lrn'] ?? ''));
+            $matchEmail = trim((string)($spMeta['email'] ?: ($spMeta['user_email'] ?? $hintEmail)));
+            $matchPhone = trim((string)($spMeta['contact_number'] ?: ($spMeta['user_contact'] ?? '')));
+            if (strlen(preg_replace('/\D/', '', $matchPhone)) < 7) {
+                $matchPhone = '';
             }
-        } elseif ($hintName !== '') {
-            $nameOnlyStmt = $pdo->prepare('SELECT * FROM student_information_sheets WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
-            $nameOnlyStmt->execute([$hintName]);
+
+            $lookupStmt = $pdo->prepare("
+                SELECT sis.* FROM student_information_sheets sis
+                LEFT JOIN student_profiles sp ON sp.id = sis.student_id
+                WHERE sis.student_id = ?
+                   OR (? > 0 AND sp.user_id = ?)
+                   OR (? != '' AND TRIM(sp.lrn) = TRIM(?))
+                   OR (? != '' AND LOWER(TRIM(sp.full_name)) = LOWER(TRIM(?)))
+                   OR (? != '' AND LOWER(TRIM(sis.name)) = LOWER(TRIM(?)))
+                   OR (? != '' AND LOWER(TRIM(sis.email_address)) = LOWER(TRIM(?)))
+                   OR (? != '' AND TRIM(sis.cellphone_number) = TRIM(?))
+                ORDER BY {$nonEmptyExpr} DESC, (sis.student_id = ?) DESC, sis.id DESC
+                LIMIT 1
+            ");
+            $lookupStmt->execute([
+                $studentProfileId,
+                $matchUserId, $matchUserId,
+                $matchLrn, $matchLrn,
+                $matchName, $matchName,
+                $matchName, $matchName,
+                $matchEmail, $matchEmail,
+                $matchPhone, $matchPhone,
+                $studentProfileId
+            ]);
+            $sheet = $lookupStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+
+            if (!$sheet && $matchName !== '') {
+                $targetTokens = $normalizeNameTokens($matchName);
+                if (count($targetTokens) >= 2) {
+                    $allSheets = $pdo->query("SELECT * FROM student_information_sheets WHERE name IS NOT NULL AND name != '' ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
+                    foreach ($allSheets as $cand) {
+                        if ($normalizeNameTokens((string)$cand['name']) === $targetTokens) {
+                            $sheet = $cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        } elseif ($hintName !== '' || $hintEmail !== '') {
+            $nameOnlyStmt = $pdo->prepare("
+                SELECT * FROM student_information_sheets sis
+                WHERE (? != '' AND LOWER(TRIM(sis.name)) = LOWER(TRIM(?)))
+                   OR (? != '' AND LOWER(TRIM(sis.email_address)) = LOWER(TRIM(?)))
+                ORDER BY {$nonEmptyExpr} DESC, sis.id DESC
+                LIMIT 1
+            ");
+            $nameOnlyStmt->execute([$hintName, $hintName, $hintEmail, $hintEmail]);
             $sheet = $nameOnlyStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+            if (!$sheet && $hintName !== '') {
+                $targetTokens = $normalizeNameTokens($hintName);
+                if (count($targetTokens) >= 2) {
+                    $allSheets = $pdo->query("SELECT * FROM student_information_sheets WHERE name IS NOT NULL AND name != '' ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
+                    foreach ($allSheets as $cand) {
+                        if ($normalizeNameTokens((string)$cand['name']) === $targetTokens) {
+                            $sheet = $cand;
+                            break;
+                        }
+                    }
+                }
+            }
             if ($sheet && !empty($sheet['student_id'])) {
                 $studentProfileId = (int)$sheet['student_id'];
             }
@@ -228,8 +352,21 @@ try {
             ]);
         }
 
-        // Ensure sheet name exactly matches the official registered student profile name
-        if ($studentProfileId) {
+        // Fill empty personal fields cleanly from student_profiles metadata if missing on sheet
+        if (!empty($spMeta)) {
+            if (!empty($spMeta['full_name'])) {
+                $sheet['name'] = $spMeta['full_name'];
+            }
+            if (empty($sheet['date_of_birth']) && !empty($spMeta['dob'])) $sheet['date_of_birth'] = $spMeta['dob'];
+            if (empty($sheet['age']) && !empty($spMeta['age'])) $sheet['age'] = $spMeta['age'];
+            if (empty($sheet['sex']) && !empty($spMeta['gender'])) $sheet['sex'] = $spMeta['gender'];
+            if (empty($sheet['civil_status']) && !empty($spMeta['civil_status'])) $sheet['civil_status'] = $spMeta['civil_status'];
+            if (empty($sheet['place_of_birth']) && !empty($spMeta['place_of_birth'])) $sheet['place_of_birth'] = $spMeta['place_of_birth'];
+            if (empty($sheet['permanent_address']) && !empty($spMeta['address'])) $sheet['permanent_address'] = $spMeta['address'];
+            if (empty($sheet['guardian_name']) && !empty($spMeta['guardian'])) $sheet['guardian_name'] = $spMeta['guardian'];
+            if (empty($sheet['email_address']) && !empty($spMeta['email'])) $sheet['email_address'] = $spMeta['email'];
+            if (empty($sheet['cellphone_number']) && !empty($spMeta['contact_number'])) $sheet['cellphone_number'] = $spMeta['contact_number'];
+        } elseif ($studentProfileId) {
             $spNameStmt = $pdo->prepare('SELECT full_name FROM student_profiles WHERE id = ? LIMIT 1');
             $spNameStmt->execute([$studentProfileId]);
             $registeredFullName = $spNameStmt->fetchColumn();
@@ -300,11 +437,11 @@ try {
             jsonError('Cellphone number cannot contain letters. Numbers only.', 422);
         }
 
-        // Preserve official registered account name if established on student profile
+        // Preserve official registered account name if established on student profile (and not a placeholder)
         $spNameStmt = $pdo->prepare('SELECT full_name FROM student_profiles WHERE id = ? LIMIT 1');
         $spNameStmt->execute([$studentProfileId]);
         $existingProfileName = trim((string)$spNameStmt->fetchColumn());
-        $sheetSaveName = !empty($existingProfileName) ? $existingProfileName : $name;
+        $sheetSaveName = (!empty($existingProfileName) && strtolower($existingProfileName) !== 'guest') ? $existingProfileName : $name;
 
         $upsert = $pdo->prepare('
             INSERT INTO student_information_sheets (

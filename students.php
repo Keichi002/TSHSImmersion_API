@@ -199,7 +199,11 @@ try {
             LEFT JOIN users u ON (u.id = sp.user_id AND u.role = "student")
             LEFT JOIN users sup_u ON (sup_u.id = sp.supervisor_id)
             LEFT JOIN users mon_u ON (mon_u.id = sp.monitor_id)
-            LEFT JOIN student_information_sheets sis ON (sis.student_id = sp.id OR LOWER(TRIM(sis.name)) = LOWER(TRIM(sp.full_name)))
+            LEFT JOIN student_information_sheets sis ON (
+                sis.student_id = sp.id
+                OR LOWER(TRIM(sis.name)) = LOWER(TRIM(sp.full_name))
+                OR (sp.email IS NOT NULL AND sp.email != "" AND LOWER(TRIM(sis.email_address)) = LOWER(TRIM(sp.email)))
+            )
             LEFT JOIN student_faces sf ON (sf.student_id = sp.id OR (u.username IS NOT NULL AND sf.username = u.username))
         ';
 
