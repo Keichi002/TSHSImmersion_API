@@ -1707,7 +1707,8 @@ try {
 
         // Check if email dispatch was requested as part of "Send and Save Changes"
         $sendCreds = !empty($input['sendCredentials']) || !empty($input['send_credentials']);
-        if ($sendCreds) {
+        $explicitReset = !empty($input['resetPassword']) || !empty($input['reset_password']);
+        if ($sendCreds && ($password !== '' || $explicitReset)) {
             $targetEmail = trim((string)($updatedUser['email'] ?? ($email ?? '')));
             if (!empty($targetEmail) && filter_var($targetEmail, FILTER_VALIDATE_EMAIL)) {
                 $passwordToSend = $password !== '' ? $password : generateComplexPassword();

@@ -20,8 +20,9 @@ try {
     }
 
     $input = getJsonInput();
-    $rawUsername = trim($input['username'] ?? ($input['accountIdentifier'] ?? ($input['account_identifier'] ?? '')));
-    $password = trim($input['password'] ?? '');
+    $rawUsername = trim((string)($input['username'] ?? ($input['accountIdentifier'] ?? ($input['account_identifier'] ?? ''))));
+    $rawPassword = (string)($input['password'] ?? '');
+    $password = trim($rawPassword);
 
     if (checkLoginRateLimit($rawUsername)) {
         jsonError('Too many login attempts. Please wait 5 minutes before trying again.', 429);
@@ -36,29 +37,55 @@ try {
 
     $stmt = $pdo->prepare('
         SELECT * FROM users 
-        WHERE (username = ? OR email = ?) 
+        WHERE (LOWER(TRIM(username)) = LOWER(TRIM(?)) OR LOWER(TRIM(email)) = LOWER(TRIM(?))) 
           AND status = "active"
+        ORDER BY (LOWER(TRIM(username)) = LOWER(TRIM(?))) DESC, id DESC
         LIMIT 1
     ');
-    $stmt->execute([$rawUsername, $rawUsername]);
+    $stmt->execute([$rawUsername, $rawUsername, $rawUsername]);
     $row = $stmt->fetch();
 
     if (!$row) {
-        
-        $stStmt = $pdo->prepare('SELECT id, full_name, email, lrn FROM student_profiles WHERE email = ? OR lrn = ? LIMIT 1');
+        $stStmt = $pdo->prepare('
+            SELECT sp.id, sp.user_id, sp.full_name, sp.email, sp.lrn
+            FROM student_profiles sp
+            WHERE (sp.lrn != "" AND TRIM(sp.lrn) = TRIM(?))
+               OR (sp.email != "" AND LOWER(TRIM(sp.email)) = LOWER(TRIM(?)))
+            ORDER BY sp.id DESC
+            LIMIT 1
+        ');
         $stStmt->execute([$rawUsername, $rawUsername]);
         $stRow = $stStmt->fetch();
-        if ($stRow && !empty($stRow['email'])) {
-            $uStmt = $pdo->prepare('SELECT * FROM users WHERE role = "student" AND email = ? AND status = "active" LIMIT 1');
-            $uStmt->execute([$stRow['email']]);
-            $row = $uStmt->fetch();
+        if ($stRow) {
+            if (!empty($stRow['user_id']) && (int)$stRow['user_id'] > 0) {
+                $uStmt = $pdo->prepare('SELECT * FROM users WHERE id = ? AND role = "student" AND status = "active" LIMIT 1');
+                $uStmt->execute([(int)$stRow['user_id']]);
+                $row = $uStmt->fetch();
+            }
+            if (!$row && !empty($stRow['email'])) {
+                $uStmt = $pdo->prepare('SELECT * FROM users WHERE role = "student" AND LOWER(TRIM(email)) = LOWER(TRIM(?)) AND status = "active" LIMIT 1');
+                $uStmt->execute([$stRow['email']]);
+                $row = $uStmt->fetch();
+            }
         }
     }
 
     if (!$row) {
-        $inactStmt = $pdo->prepare('SELECT id, status FROM users WHERE (username = ? OR email = ?) LIMIT 1');
+        $inactStmt = $pdo->prepare('SELECT id, status FROM users WHERE (LOWER(TRIM(username)) = LOWER(TRIM(?)) OR LOWER(TRIM(email)) = LOWER(TRIM(?))) LIMIT 1');
         $inactStmt->execute([$rawUsername, $rawUsername]);
         $inactRow = $inactStmt->fetch();
+        if (!$inactRow) {
+            $inactSt = $pdo->prepare('
+                SELECT u.id, u.status
+                FROM student_profiles sp
+                INNER JOIN users u ON (u.id = sp.user_id OR (sp.email != "" AND LOWER(TRIM(u.email)) = LOWER(TRIM(sp.email))))
+                WHERE (sp.lrn != "" AND TRIM(sp.lrn) = TRIM(?))
+                   OR (sp.email != "" AND LOWER(TRIM(sp.email)) = LOWER(TRIM(?)))
+                LIMIT 1
+            ');
+            $inactSt->execute([$rawUsername, $rawUsername]);
+            $inactRow = $inactSt->fetch();
+        }
         if ($inactRow) {
             $inactStatus = ucfirst($inactRow['status'] ?? 'Disabled');
             logAudit($pdo, $rawUsername, (int)$inactRow['id'], 'Login Blocked - Deactivated', 'auth', null, 'failed', "Account is {$inactStatus}");
@@ -72,8 +99,27 @@ try {
 
     $username = $row['username'];
 
-    $storedHash = (string)($row[$pwCol] ?? ($row['password_hash'] ?? ($row['pin_hash'] ?? '')));
-    $isPasswordValid = $storedHash !== '' && password_verify($password, $storedHash);
+    $hashCandidates = array_values(array_unique(array_filter([
+        trim((string)($row[$pwCol] ?? '')),
+        trim((string)($row['password_hash'] ?? '')),
+        trim((string)($row['pin_hash'] ?? '')),
+    ], fn($h) => $h !== '')));
+
+    $isPasswordValid = false;
+    $matchedHash = '';
+    foreach ($hashCandidates as $cand) {
+        if (password_verify($password, $cand) || ($rawPassword !== $password && password_verify($rawPassword, $cand))) {
+            $isPasswordValid = true;
+            $matchedHash = $cand;
+            break;
+        }
+    }
+
+    if ($isPasswordValid && $pwCol === 'password_hash' && empty($row['password_hash']) && $matchedHash !== '') {
+        try {
+            $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([$matchedHash, (int)$row['id']]);
+        } catch (Throwable $e) {}
+    }
 
     if (!$isPasswordValid) {
         recordFailedLoginAttempt($rawUsername);
