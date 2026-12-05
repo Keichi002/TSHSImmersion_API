@@ -12,6 +12,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 
 const VALID_MOA_STATUSES = ['active', 'expired', 'pending'];
 
+function normalizeMoaStatus(string $rawStatus, string $fallback = 'active'): string
+{
+    $normFallback = in_array(strtolower(trim($fallback)), VALID_MOA_STATUSES, true)
+        ? strtolower(trim($fallback))
+        : 'active';
+
+    $s = strtolower(trim(preg_replace('/\s+/', ' ', $rawStatus) ?? ''));
+    if ($s === '') {
+        return $normFallback;
+    }
+    if (in_array($s, VALID_MOA_STATUSES, true)) {
+        return $s;
+    }
+    if (str_contains($s, 'expir') || str_contains($s, 'inactive') || str_contains($s, 'terminat') || str_contains($s, 'cancel')) {
+        return 'expired';
+    }
+    if (str_contains($s, 'pending') || str_contains($s, 'review') || str_contains($s, 'draft') || str_contains($s, 'renewal')) {
+        return 'pending';
+    }
+    if ($s === 'active' || str_contains($s, 'approv') || str_contains($s, 'valid')) {
+        return 'active';
+    }
+    return $normFallback;
+}
+
 try {
     $pdo = getConnection();
 
@@ -92,7 +117,7 @@ try {
         $contactNumber = trim($input['contactNumber'] ?? ($input['phone'] ?? ''));
         $email = trim($input['email'] ?? '');
         $slots = (int) ($input['slotsAvailable'] ?? ($input['slots'] ?? 0));
-        $moaStatus = strtolower(trim($input['moaStatus'] ?? 'active'));
+        $moaStatus = normalizeMoaStatus((string)($input['moaStatus'] ?? ($input['moa_status'] ?? 'active')), 'active');
         $dateSigned = $input['dateSigned'] ?? null;
         $expirationDate = $input['expirationDate'] ?? null;
 
@@ -104,9 +129,6 @@ try {
         }
         if ($contactNumber !== '' && preg_match('/[a-zA-Z]/', $contactNumber)) {
             jsonError('Contact number cannot contain letters. Numbers only.', 422, ['field' => 'contactNumber']);
-        }
-        if (!in_array($moaStatus, VALID_MOA_STATUSES, true)) {
-            $moaStatus = 'active';
         }
 
         // Strict duplicate-prevention check: Company Name (case-insensitive and trimmed)
@@ -168,7 +190,8 @@ try {
         $contactNumber = trim($input['contactNumber'] ?? ($input['phone'] ?? ($existing['contact_number'] ?? '')));
         $email = trim($input['email'] ?? ($existing['email'] ?? ''));
         $slots = (int) ($input['slotsAvailable'] ?? ($input['slots'] ?? $existing['slots_available']));
-        $moaStatus = strtolower(trim($input['moaStatus'] ?? $existing['moa_status']));
+        $existingStatus = strtolower(trim((string) ($existing['moa_status'] ?? 'active')));
+        $moaStatus = normalizeMoaStatus((string)($input['moaStatus'] ?? ($input['moa_status'] ?? $existingStatus)), $existingStatus);
         $dateSigned = $input['dateSigned'] ?? $existing['date_signed'];
         $expirationDate = $input['expirationDate'] ?? $existing['expiration_date'];
         $isActive = array_key_exists('isActive', $input) ? (int) (bool) $input['isActive'] : (int) $existing['is_active'];
@@ -181,9 +204,6 @@ try {
         }
         if ($contactNumber !== '' && preg_match('/[a-zA-Z]/', $contactNumber)) {
             jsonError('Contact number cannot contain letters. Numbers only.', 422, ['field' => 'contactNumber']);
-        }
-        if (!in_array($moaStatus, VALID_MOA_STATUSES, true)) {
-            $moaStatus = 'active';
         }
 
         // Strict duplicate-prevention check: Company Name (case-insensitive, trimmed, excluding this partner)
