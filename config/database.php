@@ -223,7 +223,8 @@ function ensureSchemaColumns(PDO $pdo): void
             "ALTER TABLE student_profiles ADD COLUMN supervisor_name VARCHAR(255) NULL AFTER supervisor_username",
             "ALTER TABLE student_assignments ADD COLUMN supervisor_id INT NULL AFTER monitor_username",
             "ALTER TABLE student_assignments ADD COLUMN supervisor_username VARCHAR(50) NULL AFTER supervisor_id",
-            "ALTER TABLE student_assignments ADD COLUMN supervisor_name VARCHAR(255) NULL AFTER supervisor_username"
+            "ALTER TABLE student_assignments ADD COLUMN supervisor_name VARCHAR(255) NULL AFTER supervisor_username",
+            "ALTER TABLE users ADD COLUMN theme_config TEXT NULL"
         ];
         foreach ($cols as $sql) {
             try { $pdo->exec($sql); } catch (Throwable $e) {}
@@ -298,6 +299,7 @@ function mapUserRow(array $row): array
         'photo'            => $row['photo'] ?? ($row['face_photo'] ?? null),
         'facePhoto'        => $row['face_photo'] ?? ($row['facePhoto'] ?? null),
         'face_photo'       => $row['face_photo'] ?? ($row['facePhoto'] ?? null),
+        'themeConfig'      => !empty($row['theme_config']) ? (json_decode($row['theme_config'], true) ?: null) : null,
         'createdAt'        => $row['created_at'],
         'updatedAt'        => $row['updated_at'],
         // NOTE: password_hash is intentionally never returned to the client
