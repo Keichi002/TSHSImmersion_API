@@ -105,7 +105,7 @@ try {
     }
 
     if ($method === 'POST') {
-        $sessionUser = requireAuth(['admin', 'teacher', 'monitor']);
+        $sessionUser = requireAuth(['admin']);
         $input = getJsonInput();
         $actor = actorFromRequest($input);
 
@@ -166,7 +166,7 @@ try {
     }
 
     if ($method === 'PATCH' || $method === 'PUT') {
-        $sessionUser = requireAuth(['admin', 'teacher', 'monitor']);
+        $sessionUser = requireAuth(['admin']);
         $id = isset($_GET['id']) ? (int) $_GET['id'] : 0;
         if ($id <= 0) {
             jsonError('Invalid partner ID.');

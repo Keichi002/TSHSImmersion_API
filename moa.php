@@ -137,12 +137,7 @@ function resolveMonitorAssignedCompanies(PDO $pdo, array $userRow): array
 {
     $uid = (int) ($userRow['id'] ?? 0);
     $uname = trim((string) ($userRow['username'] ?? ''));
-    $rawCompanies = [];
-
-    $directComp = trim((string) ($userRow['company_assignment'] ?? ''));
-    if ($directComp !== '' && !in_array(strtolower($directComp), ['not assigned', 'unassigned', 'none', 'null'], true)) {
-        $rawCompanies[] = $directComp;
-    }
+    $rawCompanies = parseCompanyAssignmentList($userRow['company_assignment'] ?? '');
 
     try {
         $spStmt = $pdo->prepare("
@@ -156,7 +151,9 @@ function resolveMonitorAssignedCompanies(PDO $pdo, array $userRow): array
         ");
         $spStmt->execute([$uid, $uname]);
         while ($c = $spStmt->fetchColumn()) {
-            $rawCompanies[] = trim((string) $c);
+            foreach (parseCompanyAssignmentList($c) as $parsedComp) {
+                $rawCompanies[] = $parsedComp;
+            }
         }
     } catch (Throwable $e) {}
 
@@ -172,7 +169,9 @@ function resolveMonitorAssignedCompanies(PDO $pdo, array $userRow): array
         ");
         $saStmt->execute([$uid, $uname]);
         while ($c = $saStmt->fetchColumn()) {
-            $rawCompanies[] = trim((string) $c);
+            foreach (parseCompanyAssignmentList($c) as $parsedComp) {
+                $rawCompanies[] = $parsedComp;
+            }
         }
     } catch (Throwable $e) {}
 
@@ -383,12 +382,13 @@ try {
         $isMonitor = ($dbRole === 'monitor' || $dbSubRole === 'monitor');
         $isSupervisor = ($dbRole === 'supervisor');
         $isTeacher = !$isMonitor && in_array($dbRole, ['teacher', 'adviser', 'coordinator'], true);
+        $isScopedMonitorRole = ($isMonitor || $isTeacher);
 
         $allPartnersStmt = $pdo->query('SELECT * FROM partners WHERE is_active = 1 ORDER BY company_name ASC');
         $allPartners = array_map('mapPartnerRow', $allPartnersStmt->fetchAll(PDO::FETCH_ASSOC));
 
-        $assignedCompanies = $isMonitor ? resolveMonitorAssignedCompanies($pdo, $userRow) : [];
-        $availableCompanies = $isMonitor ? $assignedCompanies : $allPartners;
+        $assignedCompanies = $isScopedMonitorRole ? resolveMonitorAssignedCompanies($pdo, $userRow) : [];
+        $availableCompanies = $isScopedMonitorRole ? $assignedCompanies : $allPartners;
 
         // Attach active supervisors per partner so UI can preview recipients
         $supRows = $pdo->query("SELECT id, username, full_name, company_assignment FROM users WHERE role = 'supervisor' AND status = 'active'")->fetchAll(PDO::FETCH_ASSOC);
@@ -410,7 +410,7 @@ try {
         unset($comp);
 
         $submissions = [];
-        $monitorSentCount = 0;
+        $sentPartnerIds = [];
 
         if ($isSupervisor) {
             $supComp = trim((string) ($userRow['company_assignment'] ?? ''));
@@ -419,10 +419,10 @@ try {
                 $stmt->execute([$supComp]);
                 $submissions = array_map('mapMoaSubmissionRow', $stmt->fetchAll(PDO::FETCH_ASSOC));
             }
-        } elseif ($isMonitor) {
-            $cntStmt = $pdo->prepare('SELECT COUNT(*) FROM moa_submissions WHERE sender_id = ? OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?))');
-            $cntStmt->execute([(int) $userRow['id'], $userRow['username']]);
-            $monitorSentCount = (int) $cntStmt->fetchColumn();
+        } elseif ($isScopedMonitorRole) {
+            $sentStmt = $pdo->prepare('SELECT DISTINCT partner_id FROM moa_submissions WHERE sender_id = ? OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?))');
+            $sentStmt->execute([(int) $userRow['id'], $userRow['username']]);
+            $sentPartnerIds = array_values(array_unique(array_map('intval', $sentStmt->fetchAll(PDO::FETCH_COLUMN) ?: [])));
 
             $assignedIds = array_map(fn($p) => (int) $p['id'], $assignedCompanies);
             if (!empty($assignedIds)) {
@@ -439,20 +439,30 @@ try {
             $submissions = array_map('mapMoaSubmissionRow', $stmt->fetchAll(PDO::FETCH_ASSOC));
         }
 
+        $assignedIdsList = array_map(fn($p) => (int) $p['id'], $assignedCompanies);
+        $sentAssignedCount = count(array_intersect($assignedIdsList, $sentPartnerIds));
+        $remainingUnsentCount = max(0, count($assignedIdsList) - $sentAssignedCount);
+        $assignedNames = array_values(array_filter(array_map(fn($p) => (string) ($p['companyName'] ?? ''), $assignedCompanies)));
         $firstAssigned = $assignedCompanies[0] ?? null;
+
         jsonSuccess([
             'submissions'        => $submissions,
             'availableCompanies' => $availableCompanies,
             'assignedCompanies'  => $assignedCompanies,
             'monitorMeta'        => [
-                'isMonitor'         => $isMonitor,
-                'isTeacher'         => $isTeacher,
-                'isSupervisor'      => $isSupervisor,
-                'assignedCompany'   => $firstAssigned['companyName'] ?? null,
-                'assignedPartnerId' => $firstAssigned['id'] ?? null,
-                'sentCount'         => $monitorSentCount,
-                'maxAllowed'        => $isMonitor ? 1 : null,
-                'canSend'           => $isMonitor ? (count($assignedCompanies) > 0 && $monitorSentCount < 1) : ($isTeacher || $dbRole === 'admin'),
+                'isMonitor'            => $isMonitor,
+                'isTeacher'            => $isTeacher,
+                'isScopedToAssigned'   => $isScopedMonitorRole,
+                'isSupervisor'         => $isSupervisor,
+                'assignedCompany'      => !empty($assignedNames) ? implode(', ', $assignedNames) : null,
+                'assignedCompanyNames' => $assignedNames,
+                'assignedCount'        => count($assignedCompanies),
+                'assignedPartnerId'    => $firstAssigned['id'] ?? null,
+                'sentPartnerIds'       => $sentPartnerIds,
+                'sentCount'            => $isScopedMonitorRole ? $sentAssignedCount : count($sentPartnerIds),
+                'maxAllowed'           => $isScopedMonitorRole ? count($assignedCompanies) : null,
+                'canSend'              => $isScopedMonitorRole ? ($remainingUnsentCount > 0) : ($dbRole === 'admin'),
+                'canAddPartner'        => ($dbRole === 'admin'),
             ],
         ]);
     }
@@ -495,6 +505,8 @@ try {
         $dbRole = strtolower(trim((string) ($userRow['role'] ?? '')));
         $dbSubRole = strtolower(trim((string) ($userRow['sub_role'] ?? '')));
         $isMonitor = ($dbRole === 'monitor' || $dbSubRole === 'monitor');
+        $isTeacher = !$isMonitor && in_array($dbRole, ['teacher', 'adviser', 'coordinator'], true);
+        $isScopedMonitorRole = ($isMonitor || $isTeacher);
 
         $partnerId   = (int) ($input['partner_id'] ?? ($input['partnerId'] ?? 0));
         $companyName = trim((string) ($input['company_name'] ?? ($input['companyName'] ?? '')));
@@ -523,10 +535,10 @@ try {
         $resolvedPartnerId = (int) $partner['id'];
         $resolvedCompany   = (string) $partner['company_name'];
 
-        if ($isMonitor) {
+        if ($isScopedMonitorRole) {
             $assignedCompanies = resolveMonitorAssignedCompanies($pdo, $userRow);
             if (empty($assignedCompanies)) {
-                jsonError('You do not have an assigned company yet. A teacher must assign you to a company before you can send an MOA.', 403);
+                jsonError('You do not have any assigned company yet. An administrator must assign a company to your account before you can send an MOA.', 403);
             }
 
             $isAssignedMatch = false;
@@ -537,14 +549,16 @@ try {
                 }
             }
             if (!$isAssignedMatch) {
-                jsonError("As a Teacher Monitor, you can only send an MOA for your assigned company ({$assignedCompanies[0]['companyName']}).", 403);
+                $allowedList = implode(', ', array_map(fn($ac) => (string) ($ac['companyName'] ?? ''), $assignedCompanies));
+                jsonError("You can only send an MOA for your assigned company/companies ({$allowedList}).", 403);
             }
 
-            $cntStmt = $pdo->prepare('SELECT COUNT(*) FROM moa_submissions WHERE sender_id = ? OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?))');
-            $cntStmt->execute([(int) $userRow['id'], $userRow['username']]);
-            $existingCount = (int) $cntStmt->fetchColumn();
-            if ($existingCount >= 1) {
-                jsonError('You have already sent an MOA for your assigned company. Teacher Monitors can only send one MOA.', 409);
+            // Enforce 1 MOA per monitored company per user
+            $cntStmt = $pdo->prepare('SELECT COUNT(*) FROM moa_submissions WHERE (sender_id = ? OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?))) AND partner_id = ?');
+            $cntStmt->execute([(int) $userRow['id'], $userRow['username'], $resolvedPartnerId]);
+            $existingForCompany = (int) $cntStmt->fetchColumn();
+            if ($existingForCompany >= 1) {
+                jsonError("You have already sent an MOA for {$resolvedCompany}. Only one MOA is allowed per assigned company.", 409);
             }
         }
 

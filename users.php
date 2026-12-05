@@ -1085,7 +1085,13 @@ try {
             jsonError("The login username '{$username}' is already taken by '{$existingUserRow['full_name']}'.", 409, ['field' => 'username']);
         }
 
-        $companyAssignment = formatFormalTitleCase($input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? '')));
+        $isTeacherOrMonitorRole = in_array($role, ['teacher', 'adviser', 'monitor'], true) || !empty($input['subRole']) || !empty($input['sub_role']);
+        if ($isTeacherOrMonitorRole) {
+            $rawCompanyInput = $input['companyAssignments'] ?? ($input['company_assignments'] ?? ($input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? ''))));
+            $companyAssignment = serializeCompanyAssignments($rawCompanyInput) ?? '';
+        } else {
+            $companyAssignment = formatFormalTitleCase($input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? '')));
+        }
 
         if ($role === 'supervisor') {
             if ($companyAssignment === '') {
@@ -1489,11 +1495,18 @@ try {
             }
         }
 
-        $companyAssignment = array_key_exists('companyAssignment', $input) 
-            ? formatFormalTitleCase((string) $input['companyAssignment']) 
-            : (array_key_exists('company_assignment', $input) 
-                ? formatFormalTitleCase((string) $input['company_assignment']) 
-                : (array_key_exists('company', $input) ? formatFormalTitleCase((string) $input['company']) : ($existing['company_assignment'] ?? null)));
+        $isTeacherOrMonitorEdit = in_array($role, ['teacher', 'adviser', 'monitor'], true) || !empty($input['subRole']) || !empty($input['sub_role']);
+        $hasCompanyListInput = array_key_exists('companyAssignments', $input) || array_key_exists('company_assignments', $input);
+        $hasSingleCompanyInput = array_key_exists('companyAssignment', $input) || array_key_exists('company_assignment', $input) || array_key_exists('company', $input);
+        if ($isTeacherOrMonitorEdit && ($hasCompanyListInput || $hasSingleCompanyInput)) {
+            $rawCompanyEdit = $input['companyAssignments'] ?? ($input['company_assignments'] ?? ($input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? ''))));
+            $companyAssignment = serializeCompanyAssignments($rawCompanyEdit);
+        } elseif ($hasSingleCompanyInput) {
+            $rawSingleEdit = $input['companyAssignment'] ?? ($input['company_assignment'] ?? ($input['company'] ?? ''));
+            $companyAssignment = formatFormalTitleCase((string) $rawSingleEdit);
+        } else {
+            $companyAssignment = $existing['company_assignment'] ?? null;
+        }
 
         if ($role === 'supervisor' && !empty($companyAssignment)) {
             $supCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role = "supervisor" AND company_assignment = ? AND status = "active" AND id != ?');

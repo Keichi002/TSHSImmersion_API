@@ -224,7 +224,8 @@ function ensureSchemaColumns(PDO $pdo): void
             "ALTER TABLE student_assignments ADD COLUMN supervisor_id INT NULL AFTER monitor_username",
             "ALTER TABLE student_assignments ADD COLUMN supervisor_username VARCHAR(50) NULL AFTER supervisor_id",
             "ALTER TABLE student_assignments ADD COLUMN supervisor_name VARCHAR(255) NULL AFTER supervisor_username",
-            "ALTER TABLE users ADD COLUMN theme_config TEXT NULL"
+            "ALTER TABLE users ADD COLUMN theme_config TEXT NULL",
+            "ALTER TABLE users MODIFY COLUMN company_assignment TEXT NULL"
         ];
         foreach ($cols as $sql) {
             try { $pdo->exec($sql); } catch (Throwable $e) {}
@@ -295,6 +296,9 @@ function mapUserRow(array $row): array
         'strand'           => $row['track'] ?? ($row['student_track'] ?? null),
         'companyAssignment'=> $row['company_assignment'] ?? null,
         'company'          => $row['company_assignment'] ?? null,
+        'companyAssignments' => function_exists('parseCompanyAssignmentList')
+            ? parseCompanyAssignmentList($row['company_assignment'] ?? null)
+            : (!empty($row['company_assignment']) ? [$row['company_assignment']] : []),
         'status'           => $row['status'],
         'photo'            => $row['photo'] ?? ($row['face_photo'] ?? null),
         'facePhoto'        => $row['face_photo'] ?? ($row['facePhoto'] ?? null),

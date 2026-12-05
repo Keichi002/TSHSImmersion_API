@@ -2070,4 +2070,76 @@ function notifySupervisorInfoSheetOnDeploy(
     } catch (Throwable $e) {}
 }
 
+/**
+ * Parse a single company name, JSON array, or delimited list stored in `company_assignment`
+ * into a clean deduplicated array of company names (ignoring placeholders like "Unassigned").
+ */
+function parseCompanyAssignmentList($raw): array
+{
+    $candidates = [];
+    if (is_array($raw)) {
+        $candidates = $raw;
+    } else {
+        $str = trim((string) ($raw ?? ''));
+        if ($str === '') {
+            return [];
+        }
+        if ($str[0] === '[') {
+            $decoded = json_decode($str, true);
+            if (is_array($decoded)) {
+                $candidates = $decoded;
+            }
+        }
+        if (empty($candidates)) {
+            if (str_contains($str, '||')) {
+                $candidates = explode('||', $str);
+            } elseif (str_contains($str, ';')) {
+                $candidates = explode(';', $str);
+            } else {
+                $candidates = [$str];
+            }
+        }
+    }
+
+    $result = [];
+    $seen = [];
+    foreach ($candidates as $item) {
+        $name = trim((string) $item);
+        if ($name === '' || !isMeaningfulAssignmentValue($name)) {
+            continue;
+        }
+        $key = strtolower($name);
+        if (!isset($seen[$key])) {
+            $seen[$key] = true;
+            $result[] = $name;
+        }
+    }
+    return $result;
+}
+
+/**
+ * Normalize & serialize one or multiple company assignments for storage in `users.company_assignment`:
+ * - empty -> null
+ * - 1 company -> plain string
+ * - 2+ companies -> JSON array string
+ */
+function serializeCompanyAssignments($raw, bool $applyTitleCase = true): ?string
+{
+    $items = parseCompanyAssignmentList($raw);
+    if (empty($items)) {
+        return null;
+    }
+    if ($applyTitleCase) {
+        $items = array_map(fn($c) => formatFormalTitleCase($c), $items);
+        $items = parseCompanyAssignmentList($items);
+    }
+    if (empty($items)) {
+        return null;
+    }
+    if (count($items) === 1) {
+        return $items[0];
+    }
+    return json_encode(array_values($items), JSON_UNESCAPED_UNICODE);
+}
+
 
