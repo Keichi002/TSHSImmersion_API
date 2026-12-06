@@ -1388,7 +1388,7 @@ try {
     }
 
     if ($method === 'PATCH' || $method === 'PUT') {
-        $actor = requireAuth(['admin', 'teacher', 'supervisor', 'student']);
+        $actor = requireAuth(['admin', 'teacher', 'monitor', 'supervisor', 'student']);
         $actor['userId'] = $actor['id'] ?? ($actor['userId'] ?? null);
         $input = getJsonInput();
         $idParam = $_GET['id'] ?? ($_GET['username'] ?? ($input['id'] ?? ($input['username'] ?? '')));
@@ -1436,7 +1436,8 @@ try {
         $actorUsername = $actor['username'] ?? $reqActorUser;
         $actorId = (int)($actor['id'] ?? 0);
         if ($actorRole !== 'admin' && $actorRole !== 'teacher') {
-            if ($existing['username'] !== $actorUsername && $id !== $actorId) {
+            $sameUser = strtolower(trim((string)($existing['username'] ?? ''))) === strtolower(trim((string)$actorUsername));
+            if (!$sameUser && $id !== $actorId) {
                 jsonError('Unauthorized: You can only edit your own account.', 403);
             }
         }
@@ -1490,11 +1491,25 @@ try {
             }
         }
 
-        $currentPassword = (string)($input['currentPassword'] ?? '');
+        $rawCurrentPassword = (string)($input['currentPassword'] ?? '');
+        $currentPassword = trim($rawCurrentPassword);
         if ($currentPassword !== '') {
-            $existingHash = (string)($existing[$pwCol] ?? ($existing['password_hash'] ?? ($existing['pin_hash'] ?? '')));
-            if ($existingHash !== '' && !password_verify($currentPassword, $existingHash)) {
-                jsonError('Current password is incorrect.', 400);
+            $hashCandidates = array_values(array_unique(array_filter([
+                trim((string)($existing[$pwCol] ?? '')),
+                trim((string)($existing['password_hash'] ?? '')),
+                trim((string)($existing['pin_hash'] ?? '')),
+            ], fn($h) => $h !== '')));
+            if (!empty($hashCandidates)) {
+                $curOk = false;
+                foreach ($hashCandidates as $cand) {
+                    if (password_verify($currentPassword, $cand) || ($rawCurrentPassword !== $currentPassword && password_verify($rawCurrentPassword, $cand))) {
+                        $curOk = true;
+                        break;
+                    }
+                }
+                if (!$curOk) {
+                    jsonError('Current password is incorrect.', 400);
+                }
             }
         }
 
@@ -1580,10 +1595,23 @@ try {
         $track = trim($input['track'] ?? ($input['strand'] ?? ($existing['track'] ?? '')));
 
         if ($password !== '') {
+            $newHash = password_hash($password, PASSWORD_DEFAULT);
+            $hasPinHashCol = array_key_exists('pin_hash', $existing);
+            $hasPwHashCol = array_key_exists('password_hash', $existing);
+            $pwSetClause = "{$pwCol} = ?";
+            $pwParams = [$newHash];
+            if ($hasPinHashCol && $pwCol !== 'pin_hash') {
+                $pwSetClause .= ", pin_hash = ?";
+                $pwParams[] = $newHash;
+            }
+            if ($hasPwHashCol && $pwCol !== 'password_hash') {
+                $pwSetClause .= ", password_hash = ?";
+                $pwParams[] = $newHash;
+            }
             $update = $pdo->prepare(
-                "UPDATE users SET full_name = ?, first_name = ?, middle_name = ?, last_name = ?, suffix = ?, username = ?, email = ?, contact_number = ?, role = ?, sub_role = ?, company_assignment = ?, section_assignment = ?, track = ?, status = ?, {$pwCol} = ? WHERE id = ?"
+                "UPDATE users SET full_name = ?, first_name = ?, middle_name = ?, last_name = ?, suffix = ?, username = ?, email = ?, contact_number = ?, role = ?, sub_role = ?, company_assignment = ?, section_assignment = ?, track = ?, status = ?, {$pwSetClause} WHERE id = ?"
             );
-            $update->execute([
+            $update->execute(array_merge([
                 $fullName,
                 $firstName !== '' ? $firstName : null,
                 $middleName !== '' ? $middleName : null,
@@ -1598,9 +1626,7 @@ try {
                 $sectionAssignment !== '' ? $sectionAssignment : null,
                 $track !== '' ? $track : null,
                 $status,
-                password_hash($password, PASSWORD_DEFAULT),
-                $id,
-            ]);
+            ], $pwParams, [$id]));
         } else {
             $update = $pdo->prepare(
                 'UPDATE users SET full_name = ?, first_name = ?, middle_name = ?, last_name = ?, suffix = ?, username = ?, email = ?, contact_number = ?, role = ?, sub_role = ?, company_assignment = ?, section_assignment = ?, track = ?, status = ? WHERE id = ?'
