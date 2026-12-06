@@ -1540,22 +1540,56 @@ try {
         );
         if (
             array_key_exists('status', $input)
-            && in_array($rawStatusInput, ['inactive', 'suspended'], true)
+            && in_array($rawStatusInput, ['active', 'inactive', 'suspended'], true)
             && count($nonMetaKeys) === 0
             && ($actorRole === 'admin' || ($actorRole === 'teacher' && strtolower((string)($existing['role'] ?? '')) === 'student'))
         ) {
+            $existingRoleLower = strtolower(trim((string)($existing['role'] ?? '')));
+            $existingSubRoleLower = strtolower(trim((string)($existing['sub_role'] ?? '')));
+            $existingCompany = (string)($existing['company_assignment'] ?? '');
+            $existingSection = trim((string)($existing['section_assignment'] ?? ''));
+
+            if ($rawStatusInput === 'active') {
+                if ((in_array($existingRoleLower, ['teacher', 'adviser', 'monitor'], true) || $existingSubRoleLower === 'monitor') && trim($existingCompany) !== '') {
+                    $assignedList = parseCompanyAssignmentList($existingCompany);
+                    $conflict = findConflictingCompanyMonitor($pdo, $assignedList, $id);
+                    if ($conflict) {
+                        $owner = $conflict['owner'];
+                        $compLabel = $conflict['company'];
+                        jsonError("Partner company '{$compLabel}' already has an assigned monitor ({$owner['full_name']} - @{$owner['username']}). Only 1 monitor is allowed per company.", 409, ['field' => 'companyAssignment']);
+                    }
+                }
+                if ($existingRoleLower === 'supervisor' && trim($existingCompany) !== '') {
+                    $supCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role = "supervisor" AND LOWER(TRIM(company_assignment)) = LOWER(TRIM(?)) AND status = "active" AND id != ?');
+                    $supCheck->execute([trim($existingCompany), $id]);
+                    $existingSup = $supCheck->fetch();
+                    if ($existingSup) {
+                        jsonError("A supervisor ({$existingSup['full_name']} - @{$existingSup['username']}) is already assigned to {$existingCompany}.", 409);
+                    }
+                }
+                if (in_array($existingRoleLower, ['teacher', 'adviser'], true) && $existingSection !== '') {
+                    $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND status = "active" AND id != ?');
+                    $secCheck->execute([$existingSection, $id]);
+                    $existingTeacher = $secCheck->fetch();
+                    if ($existingTeacher) {
+                        jsonError("Section '{$existingSection}' is already occupied by teacher {$existingTeacher['full_name']} (@{$existingTeacher['username']}). Only one teacher is allowed per section.", 409);
+                    }
+                }
+            }
+
             $updStatus = $pdo->prepare('UPDATE users SET status = ? WHERE id = ?');
             $updStatus->execute([$rawStatusInput, $id]);
 
-            if (strtolower((string)($existing['role'] ?? '')) === 'student') {
-                $pdo->prepare('UPDATE student_profiles SET status = ? WHERE user_id = ?')->execute(['inactive', $id]);
+            if ($existingRoleLower === 'student') {
+                $pdo->prepare('UPDATE student_profiles SET status = ? WHERE user_id = ?')->execute([$rawStatusInput === 'active' ? 'active' : 'inactive', $id]);
             }
 
+            $auditLabel = ($rawStatusInput === 'active' ? 'Activate Account - ' : 'Deactivate Account - ') . ($existing['full_name'] ?: $existing['username']);
             logAudit(
                 $pdo,
                 $actor['username'],
                 $actor['userId'],
-                'Deactivate Account - ' . ($existing['full_name'] ?: $existing['username']),
+                $auditLabel,
                 'user',
                 $id,
                 'success',
