@@ -1977,9 +1977,9 @@ function resolveDeploymentParticipant(PDO $pdo, array $input, string $prefix): a
  * Undeployed students are allowed to log in so they can submit pre-immersion documents first.
  * Returns null if eligible, or an error message explaining why login is blocked.
  */
-function evaluateStudentLoginDeploymentEligibility(PDO $pdo, ?array $spRow, ?array $userRow = null): ?string
+function evaluateStudentLoginDeploymentEligibility(PDO $pdo, array|false|null $spRow, array|false|null $userRow = null): ?string
 {
-    if (!$spRow) {
+    if (!is_array($spRow) || !$spRow) {
         return null;
     }
 

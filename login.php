@@ -144,12 +144,12 @@ try {
             if ($userId > 0) {
                 $spStmt = $pdo->prepare('SELECT * FROM student_profiles WHERE user_id = ? ORDER BY id DESC LIMIT 1');
                 $spStmt->execute([$userId]);
-                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC);
+                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC) ?: null;
             }
             if (!$spRow && !empty($row['email'])) {
                 $spStmt = $pdo->prepare('SELECT * FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND LOWER(email) = LOWER(?) ORDER BY id DESC LIMIT 1');
                 $spStmt->execute([$row['email']]);
-                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC);
+                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC) ?: null;
                 if ($spRow && $userId > 0) {
                     $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$userId, $spRow['id']]);
                     $spRow['user_id'] = $userId;
@@ -158,7 +158,7 @@ try {
             if (!$spRow && !empty($row['full_name'])) {
                 $spStmt = $pdo->prepare('SELECT * FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
                 $spStmt->execute([$row['full_name']]);
-                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC);
+                $spRow = $spStmt->fetch(PDO::FETCH_ASSOC) ?: null;
                 if ($spRow && $userId > 0) {
                     $pdo->prepare('UPDATE student_profiles SET user_id = ? WHERE id = ?')->execute([$userId, $spRow['id']]);
                     $spRow['user_id'] = $userId;
@@ -206,7 +206,7 @@ try {
             
         }
 
-        $deploymentBlockReason = evaluateStudentLoginDeploymentEligibility($pdo, $spRow, $row);
+        $deploymentBlockReason = evaluateStudentLoginDeploymentEligibility($pdo, is_array($spRow) ? $spRow : null, is_array($row) ? $row : null);
         if ($deploymentBlockReason !== null) {
             logAudit($pdo, $username, (int) $row['id'], 'Login Blocked - Incomplete Deployment', 'auth', null, 'blocked', $deploymentBlockReason);
             jsonError($deploymentBlockReason, 403);
