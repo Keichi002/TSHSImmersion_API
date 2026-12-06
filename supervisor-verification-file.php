@@ -16,7 +16,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 }
 
 try {
-    $sessionUser = getCurrentUserSession();
+    $sessionUser = requireAuth(['supervisor', 'admin']);
     $role = strtolower($sessionUser['role'] ?? 'guest');
 
     if ($role === 'guest') {
@@ -64,8 +64,6 @@ try {
         $uRow = $sStmt->fetch(PDO::FETCH_ASSOC);
         $actualUserId = (int)($uRow['id'] ?? $sessId);
 
-        $chkStmt = $pdo->prepare('SELECT id_front_path,背面: id_back_path FROM supervisor_verifications WHERE supervisor_user_id = ? LIMIT 1');
-        // fallback query without pseudo-syntax:
         $chkStmt = $pdo->prepare('SELECT id_front_path, id_back_path FROM supervisor_verifications WHERE supervisor_user_id = ? LIMIT 1');
         $chkStmt->execute([$actualUserId]);
         $vRow = $chkStmt->fetch(PDO::FETCH_ASSOC);

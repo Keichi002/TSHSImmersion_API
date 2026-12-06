@@ -89,19 +89,77 @@ function svStripExifAndSave(string $sourcePath, string $destPath, string $mime):
     return move_uploaded_file($sourcePath, $destPath);
 }
 
+function svEnsureVerificationTables(PDO $pdo): void {
+    static $ensured = false;
+    if ($ensured) return;
+    $ensured = true;
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS `supervisor_verifications` (
+          `id` INT AUTO_INCREMENT PRIMARY KEY,
+          `supervisor_user_id` INT NOT NULL UNIQUE,
+          `first_name` VARCHAR(100) NULL,
+          `middle_name` VARCHAR(100) NULL,
+          `last_name` VARCHAR(100) NULL,
+          `suffix` VARCHAR(20) NULL,
+          `date_of_birth` DATE NULL,
+          `sex` VARCHAR(30) NULL,
+          `civil_status` VARCHAR(30) NULL,
+          `citizenship` VARCHAR(50) DEFAULT 'Filipino',
+          `tin_encrypted` TEXT NULL,
+          `tin_last4` VARCHAR(4) NULL,
+          `id_type` VARCHAR(100) NULL,
+          `id_number_encrypted` TEXT NULL,
+          `id_number_last4` VARCHAR(4) NULL,
+          `id_expiry_date` DATE NULL,
+          `id_no_expiry` TINYINT(1) DEFAULT 0,
+          `issuing_authority` VARCHAR(150) NULL,
+          `id_front_path` VARCHAR(255) NULL,
+          `id_back_path` VARCHAR(255) NULL,
+          `id_front_mime` VARCHAR(50) NULL,
+          `id_back_mime` VARCHAR(50) NULL,
+          `status` ENUM('draft', 'submitted', 'verified', 'returned') NOT NULL DEFAULT 'draft',
+          `reviewer_remarks` TEXT NULL,
+          `reviewed_by` INT NULL,
+          `reviewed_at` DATETIME NULL,
+          `submitted_at` DATETIME NULL,
+          `consent_at` DATETIME NULL,
+          `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX `idx_sv_status` (`status`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS `supervisor_verification_audit_logs` (
+          `id` INT AUTO_INCREMENT PRIMARY KEY,
+          `verification_id` INT NULL,
+          `actor_user_id` INT NOT NULL,
+          `actor_username` VARCHAR(60) NOT NULL,
+          `actor_role` VARCHAR(30) NOT NULL,
+          `action` VARCHAR(60) NOT NULL,
+          `details` TEXT NULL,
+          `ip_address` VARCHAR(45) NULL,
+          `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX `idx_sval_action` (`action`),
+          INDEX `idx_sval_actor` (`actor_user_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+}
+
 try {
     $pdo = getConnection();
+    svEnsureVerificationTables($pdo);
     $method = $_SERVER['REQUEST_METHOD'];
-    $sessionUser = getCurrentUserSession();
-    $actorRole = strtolower($sessionUser['role'] ?? 'guest');
+    $jsonInput = getJsonInput();
+    $actor = requireAuth(['supervisor', 'admin', 'teacher', 'monitor', 'adviser']);
+    $actorRole = strtolower($actor['role'] ?? 'guest');
 
     if ($actorRole === 'guest') {
         jsonError('Unauthorized. Session expired or not logged in.', 401);
     }
 
     // Resolve supervisor user ID
-    $sessId = (int)($sessionUser['id'] ?? 0);
-    $sessUsername = trim($sessionUser['username'] ?? '');
+    $sessId = (int)($actor['id'] ?? 0);
+    $sessUsername = trim($actor['username'] ?? '');
     $uStmt = $pdo->prepare('SELECT id, username, role, full_name AS display_name, company_assignment AS company, email FROM users WHERE id = ? OR username = ? LIMIT 1');
     $uStmt->execute([$sessId, $sessUsername]);
     $currentUserRecord = $uStmt->fetch(PDO::FETCH_ASSOC);
@@ -111,7 +169,8 @@ try {
     }
 
     $actualUserId = (int)$currentUserRecord['id'];
-    $action = trim($_GET['action'] ?? ($_POST['action'] ?? ''));
+    $actorRole = strtolower($currentUserRecord['role'] ?? $actorRole);
+    $action = trim((string)($_GET['action'] ?? ($_POST['action'] ?? ($jsonInput['action'] ?? ''))));
 
     // =========================================================================
     // 1. GET: FETCH CURRENT SUPERVISOR'S SHEET
@@ -696,7 +755,7 @@ try {
         // Audit Log
         $auditStmt = $pdo->prepare('
             INSERT INTO supervisor_verification_audit_logs (verification_id, actor_user_id, actor_username, actor_role, action, details, ip_address)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         ');
         $auditStmt->execute([
             $id,
@@ -748,7 +807,7 @@ try {
             // Audit
             $auditStmt = $pdo->prepare('
                 INSERT INTO supervisor_verification_audit_logs (verification_id, actor_user_id, actor_username, actor_role, action, details, ip_address)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
             ');
             $auditStmt->execute([
                 $id,
