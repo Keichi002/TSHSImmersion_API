@@ -639,6 +639,38 @@ try {
         ');
         $subStmt->execute([$actualUserId]);
 
+        // Notify all active admins that a supervisor submitted their ID for review
+        try {
+            $supFullName = trim(implode(' ', array_filter([
+                trim((string)($row['first_name'] ?? '')),
+                trim((string)($row['middle_name'] ?? '')),
+                trim((string)($row['last_name'] ?? '')),
+                (($row['suffix'] ?? 'None') !== 'None' ? trim((string)$row['suffix']) : '')
+            ])));
+            if ($supFullName === '') {
+                $supFullName = $currentUserRecord['display_name'] ?: $currentUserRecord['username'];
+            }
+            $supCompany = trim((string)($currentUserRecord['company'] ?? '')) ?: 'Partner Enterprise';
+            $verificationId = (int)($row['id'] ?? 0);
+            $notifTitle = 'Supervisor ID Verification Submitted';
+            $notifMsg = "{$supFullName} ({$supCompany}) submitted their Government ID & TIN verification sheet for admin review.";
+
+            $admStmt = $pdo->query("SELECT username FROM users WHERE LOWER(TRIM(role)) = 'admin' AND status = 'active'");
+            $admins = $admStmt ? $admStmt->fetchAll(PDO::FETCH_ASSOC) : [];
+            if (!empty($admins)) {
+                foreach ($admins as $adm) {
+                    $admUser = trim((string)($adm['username'] ?? ''));
+                    if ($admUser !== '') {
+                        createNotification($pdo, $admUser, 'admin', 'supervisor_id_submitted', $notifTitle, $notifMsg, $verificationId);
+                    }
+                }
+            } else {
+                createNotification($pdo, '', 'admin', 'supervisor_id_submitted', $notifTitle, $notifMsg, $verificationId);
+            }
+        } catch (Throwable $notifErr) {
+            // Non-fatal: submission succeeded even if notification failed
+        }
+
         jsonSuccess([
             'message' => 'Your ID verification sheet has been submitted. An administrator or coordinator will verify it.',
             'status' => 'submitted'
@@ -663,8 +695,15 @@ try {
                 sv.middle_name,
                 sv.last_name,
                 sv.suffix,
+                sv.date_of_birth,
+                sv.sex,
+                sv.civil_status,
+                sv.citizenship,
                 sv.status,
                 sv.id_type,
+                sv.id_expiry_date,
+                sv.id_no_expiry,
+                sv.issuing_authority,
                 sv.tin_last4,
                 sv.id_number_last4,
                 sv.id_front_path,
@@ -701,8 +740,15 @@ try {
                 'full_name' => $fullName,
                 'company' => $r['company'] ?: 'Partner Enterprise',
                 'email' => $r['email'],
+                'date_of_birth' => $r['date_of_birth'] ?? '',
+                'sex' => $r['sex'] ?? '',
+                'civil_status' => $r['civil_status'] ?? '',
+                'citizenship' => $r['citizenship'] ?: 'Filipino',
                 'status' => $r['status'],
                 'id_type' => $r['id_type'] ?: 'Not Specified',
+                'id_expiry_date' => $r['id_expiry_date'] ?? '',
+                'id_no_expiry' => !empty($r['id_no_expiry']),
+                'issuing_authority' => $r['issuing_authority'] ?? '',
                 'tin_masked' => svMaskTin(null, $r['tin_last4']),
                 'id_number_masked' => svMaskIdNumber(null, $r['id_number_last4']),
                 'has_front' => !empty($r['id_front_path']),
@@ -766,6 +812,21 @@ try {
             'Decision: ' . $newStatus . ($remarks ? ' | Remarks: ' . $remarks : ''),
             $_SERVER['REMOTE_ADDR'] ?? 'unknown'
         ]);
+
+        // Notify supervisor of verification outcome
+        try {
+            $supStmt = $pdo->prepare('SELECT u.username FROM supervisor_verifications sv JOIN users u ON u.id = sv.supervisor_user_id WHERE sv.id = ? LIMIT 1');
+            $supStmt->execute([$id]);
+            $supRow = $supStmt->fetch(PDO::FETCH_ASSOC);
+            if ($supRow && !empty($supRow['username'])) {
+                $notifType = $newStatus === 'verified' ? 'supervisor_id_verified' : 'supervisor_id_returned';
+                $notifTitle = $newStatus === 'verified' ? 'Supervisor ID Verified' : 'Supervisor ID Verification Returned';
+                $notifMessage = $newStatus === 'verified'
+                    ? 'Your Government ID & TIN verification sheet has been verified and approved by the administrator.'
+                    : 'Your Government ID verification sheet was returned for revision. Remarks: ' . $remarks;
+                createNotification($pdo, $supRow['username'], 'supervisor', $notifType, $notifTitle, $notifMessage, $id);
+            }
+        } catch (Throwable $notifErr) {}
 
         jsonSuccess([
             'message' => 'Supervisor ID verification marked as ' . strtoupper($newStatus) . '.',

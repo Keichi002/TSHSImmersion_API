@@ -334,14 +334,48 @@ function requireAuth(array $allowedRoles = []): array
             if (!empty($allowedRoles) && !$checkRoleAllowed($actorRole, $allowedRoles)) {
                 jsonError('Unauthorized access.', 401);
             }
-            return [
+            $user = [
                 'id'       => $actor['userId'],
                 'username' => $actor['username'],
                 'role'     => $actorRole
             ];
+        } else {
+            jsonError('Authentication required.', 401);
         }
-        jsonError('Authentication required.', 401);
     }
+
+    // Verify account is still active in the database (forces immediate logout when deactivated)
+    if ($user && strtolower(trim((string)($user['username'] ?? ''))) !== 'guest') {
+        try {
+            $statusPdo = getConnection();
+            $liveUser = lookupUserByUsernameOrId(
+                $statusPdo,
+                (string)($user['username'] ?? ''),
+                (int)($user['id'] ?? 0)
+            );
+            if ($liveUser) {
+                $liveStatus = strtolower(trim((string)($liveUser['status'] ?? 'active')));
+                if ($liveStatus !== 'active') {
+                    $_SESSION = [];
+                    if (session_status() === PHP_SESSION_ACTIVE) {
+                        @session_destroy();
+                    }
+                    jsonError(
+                        'Your account has been deactivated by an administrator. You have been logged out.',
+                        403,
+                        [
+                            'code' => 'ACCOUNT_DEACTIVATED',
+                            'forceLogout' => true,
+                            'accountStatus' => $liveStatus
+                        ]
+                    );
+                }
+            }
+        } catch (Throwable $e) {
+            // Do not mask auth flow on transient lookup errors
+        }
+    }
+
     if (!empty($allowedRoles) && $user && !$checkRoleAllowed($user['role'] ?? '', $allowedRoles)) {
         jsonError('Unauthorized access for this role.', 403);
     }
