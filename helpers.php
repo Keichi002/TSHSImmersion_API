@@ -23,7 +23,7 @@ function applyCorsHeaders(string $methods = 'GET, POST, PUT, PATCH, DELETE, OPTI
 
     header('Access-Control-Allow-Origin: ' . $allowOriginHeader);
     header('Access-Control-Allow-Methods: ' . $methods);
-    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Actor-Username, X-Actor-Id, X-Actor-Role, X-HTTP-Method-Override');
+    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Actor-Username, X-Actor-Id, X-Actor-Role, X-HTTP-Method-Override, Cache-Control, Pragma');
     header('Access-Control-Allow-Credentials: true');
     header('Vary: Origin');
 }

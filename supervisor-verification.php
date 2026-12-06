@@ -93,6 +93,17 @@ function svEnsureVerificationTables(PDO $pdo): void {
     static $ensured = false;
     if ($ensured) return;
     $ensured = true;
+    try {
+        $chk = $pdo->query("SHOW TABLES LIKE 'supervisor_verifications'");
+        $hasMain = $chk && $chk->fetchColumn();
+        $chkLog = $pdo->query("SHOW TABLES LIKE 'supervisor_verification_audit_logs'");
+        $hasLog = $chkLog && $chkLog->fetchColumn();
+        if ($hasMain && $hasLog) {
+            return;
+        }
+    } catch (Throwable $e) {
+        // Proceed to CREATE TABLE IF NOT EXISTS fallback
+    }
     $pdo->exec("
         CREATE TABLE IF NOT EXISTS `supervisor_verifications` (
           `id` INT AUTO_INCREMENT PRIMARY KEY,
@@ -160,8 +171,8 @@ try {
     // Resolve supervisor user ID
     $sessId = (int)($actor['id'] ?? 0);
     $sessUsername = trim($actor['username'] ?? '');
-    $uStmt = $pdo->prepare('SELECT id, username, role, full_name AS display_name, company_assignment AS company, email FROM users WHERE id = ? OR username = ? LIMIT 1');
-    $uStmt->execute([$sessId, $sessUsername]);
+    $uStmt = $pdo->prepare('SELECT id, username, role, full_name AS display_name, company_assignment AS company, email FROM users WHERE (? > 0 AND id = ?) OR (? != "" AND LOWER(TRIM(username)) = LOWER(TRIM(?))) LIMIT 1');
+    $uStmt->execute([$sessId, $sessId, $sessUsername, $sessUsername]);
     $currentUserRecord = $uStmt->fetch(PDO::FETCH_ASSOC);
 
     if (!$currentUserRecord) {
