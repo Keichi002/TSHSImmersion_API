@@ -2119,6 +2119,13 @@ function notifySupervisorInfoSheetOnDeploy(
     } catch (Throwable $e) {}
 }
 
+function normalizeCompanyCompareKey(?string $value): string
+{
+    $decoded = html_entity_decode(trim((string) ($value ?? '')), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $collapsed = preg_replace('/\s+/u', ' ', trim($decoded)) ?? trim($decoded);
+    return strtolower($collapsed);
+}
+
 /**
  * Parse a single company name, JSON array, or delimited list stored in `company_assignment`
  * into a clean deduplicated array of company names (ignoring placeholders like "Unassigned").
@@ -2157,8 +2164,8 @@ function parseCompanyAssignmentList($raw): array
         if ($name === '' || !isMeaningfulAssignmentValue($name)) {
             continue;
         }
-        $key = strtolower($name);
-        if (!isset($seen[$key])) {
+        $key = normalizeCompanyCompareKey($name);
+        if ($key !== '' && !isset($seen[$key])) {
             $seen[$key] = true;
             $result[] = $name;
         }

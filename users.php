@@ -34,7 +34,10 @@ function findConflictingCompanyMonitor(PDO $pdo, array $assignedCompanies, int $
     foreach ($assignedCompanies as $comp) {
         $clean = trim((string)$comp);
         if ($clean === '') continue;
-        $wantedMap[strtolower($clean)] = $clean;
+        $key = normalizeCompanyCompareKey($clean);
+        if ($key !== '') {
+            $wantedMap[$key] = $clean;
+        }
     }
     if (empty($wantedMap)) {
         return null;
@@ -44,7 +47,7 @@ function findConflictingCompanyMonitor(PDO $pdo, array $assignedCompanies, int $
         SELECT id, full_name, username, role, sub_role, company_assignment, status
         FROM users
         WHERE (
-            LOWER(TRIM(role)) IN ('teacher', 'adviser', 'monitor')
+            LOWER(TRIM(role)) IN ('teacher', 'adviser', 'monitor', 'teacher_monitor', 'teacher monitor', 'teacher_adviser', 'teacher adviser')
             OR LOWER(TRIM(COALESCE(sub_role, ''))) = 'monitor'
         )
         AND LOWER(TRIM(COALESCE(status, 'active'))) NOT IN ('inactive', 'deleted', 'suspended')
@@ -58,7 +61,7 @@ function findConflictingCompanyMonitor(PDO $pdo, array $assignedCompanies, int $
     foreach ($rows as $row) {
         $existingCompanies = parseCompanyAssignmentList($row['company_assignment'] ?? '');
         foreach ($existingCompanies as $existingComp) {
-            $key = strtolower(trim((string)$existingComp));
+            $key = normalizeCompanyCompareKey((string)$existingComp);
             if ($key !== '' && isset($wantedMap[$key])) {
                 return [
                     'company' => $wantedMap[$key],
@@ -67,6 +70,40 @@ function findConflictingCompanyMonitor(PDO $pdo, array $assignedCompanies, int $
             }
         }
     }
+
+    // Also check dedicated Teacher Monitor accounts linked to a company via active student placements
+    try {
+        $spStmt = $pdo->prepare("
+            SELECT DISTINCT u.id, u.full_name, u.username, u.role, u.sub_role, sp.company_assignment AS assigned_company
+            FROM student_profiles sp
+            INNER JOIN users u ON (
+                (sp.monitor_id IS NOT NULL AND sp.monitor_id = u.id)
+                OR (sp.monitor_username IS NOT NULL AND TRIM(sp.monitor_username) != '' AND LOWER(TRIM(sp.monitor_username)) = LOWER(TRIM(u.username)))
+            )
+            WHERE (
+                LOWER(TRIM(u.role)) IN ('monitor', 'teacher_monitor', 'teacher monitor')
+                OR LOWER(TRIM(COALESCE(u.sub_role, ''))) = 'monitor'
+            )
+            AND LOWER(TRIM(COALESCE(u.status, 'active'))) NOT IN ('inactive', 'deleted', 'suspended')
+            AND u.id != ?
+            AND sp.status = 'active'
+            AND sp.company_assignment IS NOT NULL
+            AND TRIM(sp.company_assignment) != ''
+        ");
+        $spStmt->execute([$excludeUserId]);
+        foreach ($spStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            foreach (parseCompanyAssignmentList($row['assigned_company'] ?? '') as $existingComp) {
+                $key = normalizeCompanyCompareKey((string)$existingComp);
+                if ($key !== '' && isset($wantedMap[$key])) {
+                    return [
+                        'company' => $wantedMap[$key],
+                        'owner' => $row
+                    ];
+                }
+            }
+        }
+    } catch (Throwable $e) {}
+
     return null;
 }
 
@@ -1138,7 +1175,7 @@ try {
         if ($role === 'monitor' && $companyAssignment === '') {
             jsonError('At least one Partner Host Company Assignment is required for Teacher Monitor accounts.', 400, ['field' => 'companyAssignment']);
         }
-        if ($isTeacherOrMonitorRole && $companyAssignment !== '' && strtolower(trim((string)$status)) === 'active') {
+        if ($isTeacherOrMonitorRole && $companyAssignment !== '' && !in_array(strtolower(trim((string)$status)), ['inactive', 'deleted', 'suspended'], true)) {
             $assignedList = parseCompanyAssignmentList($companyAssignment);
             $conflict = findConflictingCompanyMonitor($pdo, $assignedList, 0);
             if ($conflict) {
@@ -1627,7 +1664,7 @@ try {
         if (!$isDeactivating && $role === 'monitor' && ($companyAssignment === null || trim((string)$companyAssignment) === '')) {
             jsonError('At least one Partner Host Company Assignment is required for Teacher Monitor accounts.', 400, ['field' => 'companyAssignment']);
         }
-        if (!$isDeactivating && $isTeacherOrMonitorEdit && !empty($companyAssignment) && strtolower(trim((string)$status)) === 'active') {
+        if (!$isDeactivating && $isTeacherOrMonitorEdit && !empty($companyAssignment) && !in_array(strtolower(trim((string)$status)), ['inactive', 'deleted', 'suspended'], true)) {
             $assignedList = parseCompanyAssignmentList($companyAssignment);
             $conflict = findConflictingCompanyMonitor($pdo, $assignedList, $id);
             if ($conflict) {
