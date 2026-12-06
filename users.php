@@ -1493,6 +1493,43 @@ try {
             }
         }
 
+        $rawStatusInput = strtolower(trim((string)($input['status'] ?? '')));
+        if ($rawStatusInput === 'disabled') {
+            $rawStatusInput = 'inactive';
+        }
+        $nonMetaKeys = array_diff(
+            array_keys($input),
+            ['status', 'id', 'username', 'actorUsername', 'actor_username', 'actorRole', 'actor_role', 'actorId', 'actor_id']
+        );
+        if (
+            array_key_exists('status', $input)
+            && in_array($rawStatusInput, ['inactive', 'suspended'], true)
+            && count($nonMetaKeys) === 0
+            && ($actorRole === 'admin' || ($actorRole === 'teacher' && strtolower((string)($existing['role'] ?? '')) === 'student'))
+        ) {
+            $updStatus = $pdo->prepare('UPDATE users SET status = ? WHERE id = ?');
+            $updStatus->execute([$rawStatusInput, $id]);
+
+            if (strtolower((string)($existing['role'] ?? '')) === 'student') {
+                $pdo->prepare('UPDATE student_profiles SET status = ? WHERE user_id = ?')->execute(['inactive', $id]);
+            }
+
+            logAudit(
+                $pdo,
+                $actor['username'],
+                $actor['userId'],
+                'Deactivate Account - ' . ($existing['full_name'] ?: $existing['username']),
+                'user',
+                $id,
+                'success',
+                "Status changed to {$rawStatusInput}"
+            );
+
+            $freshStmt = $pdo->prepare('SELECT * FROM users WHERE id = ?');
+            $freshStmt->execute([$id]);
+            jsonSuccess(mapUserRow($freshStmt->fetch()));
+        }
+
         $nameParts = resolvePersonNameParts($input, $existing);
         $fullName = $nameParts['fullName'];
         $firstName = $nameParts['firstName'];
@@ -1502,7 +1539,15 @@ try {
 
         $username = trim($input['username'] ?? $existing['username']);
         $email = array_key_exists('email', $input) ? trim((string) $input['email']) : $existing['email'];
-        if (array_key_exists('email', $input)) {
+        $role = strtolower(trim($input['role'] ?? $existing['role']));
+        $status = strtolower(trim($input['status'] ?? $existing['status']));
+        if ($status === 'disabled') {
+            $status = 'inactive';
+        }
+        $isDeactivating = in_array($status, ['inactive', 'suspended'], true);
+        $password = trim($input['password'] ?? '');
+
+        if (!$isDeactivating && array_key_exists('email', $input)) {
             $checkEmail = trim((string)$input['email']);
             if ($checkEmail === '') {
                 jsonError('Email address cannot be empty.');
@@ -1512,15 +1557,17 @@ try {
             }
         }
         $contactNumber = array_key_exists('contactNumber', $input) ? trim((string) $input['contactNumber']) : (array_key_exists('contact_number', $input) ? trim((string) $input['contact_number']) : $existing['contact_number']);
-        $role = strtolower(trim($input['role'] ?? $existing['role']));
-        $status = strtolower(trim($input['status'] ?? $existing['status']));
-        $password = trim($input['password'] ?? '');
 
-        if ($fullName === '' || $username === '') {
-            jsonError('Full name and username are required.');
-        }
-        if (preg_match('/[0-9]/', $fullName)) {
-            jsonError('Full name cannot contain numbers. Letters only.', 422);
+        if (!$isDeactivating) {
+            if ($fullName === '' || $username === '') {
+                jsonError('Full name and username are required.');
+            }
+            if (preg_match('/[0-9]/', $fullName)) {
+                jsonError('Full name cannot contain numbers. Letters only.', 422);
+            }
+        } else {
+            if ($fullName === '') $fullName = (string)($existing['full_name'] ?? $existing['username'] ?? '');
+            if ($username === '') $username = (string)($existing['username'] ?? '');
         }
         if ($role === 'admin' && strtolower($existing['role'] ?? '') !== 'admin') {
             $adminCount = (int)$pdo->query('SELECT COUNT(*) FROM users WHERE role = "admin"')->fetchColumn();
@@ -1577,10 +1624,10 @@ try {
             $companyAssignment = $existing['company_assignment'] ?? null;
         }
 
-        if ($role === 'monitor' && ($companyAssignment === null || trim((string)$companyAssignment) === '')) {
+        if (!$isDeactivating && $role === 'monitor' && ($companyAssignment === null || trim((string)$companyAssignment) === '')) {
             jsonError('At least one Partner Host Company Assignment is required for Teacher Monitor accounts.', 400, ['field' => 'companyAssignment']);
         }
-        if ($isTeacherOrMonitorEdit && !empty($companyAssignment) && strtolower(trim((string)$status)) === 'active') {
+        if (!$isDeactivating && $isTeacherOrMonitorEdit && !empty($companyAssignment) && strtolower(trim((string)$status)) === 'active') {
             $assignedList = parseCompanyAssignmentList($companyAssignment);
             $conflict = findConflictingCompanyMonitor($pdo, $assignedList, $id);
             if ($conflict) {
@@ -1589,7 +1636,7 @@ try {
                 jsonError("Partner company '{$compLabel}' already has an assigned monitor ({$owner['full_name']} - @{$owner['username']}). Only 1 monitor is allowed per company.", 409, ['field' => 'companyAssignment']);
             }
         }
-        if ($role === 'supervisor' && !empty($companyAssignment)) {
+        if (!$isDeactivating && $role === 'supervisor' && !empty($companyAssignment)) {
             $supCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role = "supervisor" AND company_assignment = ? AND status = "active" AND id != ?');
             $supCheck->execute([$companyAssignment, $id]);
             $existingSup = $supCheck->fetch();
@@ -1639,7 +1686,7 @@ try {
                     ? formatFormalTitleCase((string) $input['advisorySection']) 
                     : (array_key_exists('section', $input) ? formatFormalTitleCase((string) $input['section']) : ($existing['section_assignment'] ?? null))));
 
-        if (in_array($role, ['teacher', 'adviser']) && !empty($sectionAssignment)) {
+        if (!$isDeactivating && in_array($role, ['teacher', 'adviser']) && !empty($sectionAssignment)) {
             $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND section_assignment = ? AND id != ? AND status = "active"');
             $secCheck->execute([$sectionAssignment, $id]);
             $existingTeacher = $secCheck->fetch();
