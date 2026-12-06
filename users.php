@@ -1253,42 +1253,55 @@ try {
             $dob = trim($input['dob'] ?? ($input['birthdate'] ?? ''));
 
             // --- Resolve teacherId: validate FK against users table ---
-            // If the supplied teacherId doesn't exist, resolve by username or actor
+            $teacherRolesSql = "('teacher', 'adviser', 'monitor', 'coordinator', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor')";
+            $explicitTeacherProvided = ($teacherId > 0 || $teacherUsername !== '');
             if ($teacherId > 0) {
-                $tCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE id = ? AND role = "teacher"');
+                $tCheck = $pdo->prepare("SELECT id, full_name, username FROM users WHERE id = ? AND LOWER(TRIM(role)) IN {$teacherRolesSql} LIMIT 1");
                 $tCheck->execute([$teacherId]);
                 $tRow = $tCheck->fetch();
                 if (!$tRow) {
-                    $teacherId = 0; // invalid, will re-resolve below
+                    $teacherId = 0;
                 } else {
-                    if (empty($teacherName))    $teacherName    = $tRow['full_name'];
+                    if (empty($teacherName)) $teacherName = $tRow['full_name'];
                     if (empty($teacherUsername)) $teacherUsername = $tRow['username'];
                 }
             }
             if ($teacherId <= 0) {
-                // Try to resolve by teacherUsername from payload, then actorUsername
-                $lookupUsername = $teacherUsername ?: ($input['actorUsername'] ?? '');
+                $actorIsTeacher = in_array(strtolower(trim((string)($actor['role'] ?? ''))), ['teacher', 'adviser', 'monitor', 'coordinator', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor'], true);
+                $lookupUsername = $teacherUsername ?: ($actorIsTeacher ? ($actor['username'] ?? ($input['actorUsername'] ?? '')) : '');
                 if ($lookupUsername !== '') {
-                    $tCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE username = ? AND role = "teacher"');
+                    $tCheck = $pdo->prepare("SELECT id, full_name, username FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) AND LOWER(TRIM(role)) IN {$teacherRolesSql} LIMIT 1");
                     $tCheck->execute([$lookupUsername]);
                     $tRow = $tCheck->fetch();
                     if ($tRow) {
                         $teacherId       = (int)$tRow['id'];
                         $teacherName     = $teacherName     ?: $tRow['full_name'];
                         $teacherUsername = $teacherUsername ?: $tRow['username'];
+                        $explicitTeacherProvided = true;
                     }
+                }
+            }
+            if ($teacherId <= 0 && $section !== '') {
+                $tSecCheck = $pdo->prepare("SELECT id, full_name, username FROM users WHERE LOWER(TRIM(role)) IN ('teacher', 'adviser', 'coordinator') AND LOWER(TRIM(COALESCE(section_assignment, ''))) = LOWER(TRIM(?)) AND status = 'active' LIMIT 1");
+                $tSecCheck->execute([$section]);
+                $tSecRow = $tSecCheck->fetch();
+                if ($tSecRow) {
+                    $teacherId       = (int)$tSecRow['id'];
+                    $teacherName     = $teacherName     ?: $tSecRow['full_name'];
+                    $teacherUsername = $teacherUsername ?: $tSecRow['username'];
+                    $explicitTeacherProvided = true;
                 }
             }
             if ($teacherId <= 0) {
                 // Last resort: pick the first teacher in the DB
-                $tCheck = $pdo->query('SELECT id, full_name, username FROM users WHERE role = "teacher" LIMIT 1');
+                $tCheck = $pdo->query("SELECT id, full_name, username FROM users WHERE LOWER(TRIM(role)) IN ('teacher', 'adviser') LIMIT 1");
                 $tRow = $tCheck->fetch();
                 if ($tRow) {
                     $teacherId       = (int)$tRow['id'];
                     $teacherName     = $teacherName     ?: $tRow['full_name'];
                     $teacherUsername = $teacherUsername ?: $tRow['username'];
                 } else {
-                    $teacherId = null; // No teacher in DB at all
+                    $teacherId = null;
                 }
             }
             $gender = trim($input['gender'] ?? '');
@@ -1301,7 +1314,7 @@ try {
             ensureStudentProfileNameColumns($pdo);
 
             $spFind = $pdo->prepare('
-                SELECT id, track, section, company_assignment, contact_number, dob, gender, address, guardian, guardian_contact 
+                SELECT id, track, section, company_assignment, contact_number, dob, gender, address, guardian, guardian_contact, teacher_id, teacher_username, teacher_name
                 FROM student_profiles 
                 WHERE (user_id IS NULL OR user_id = 0 OR user_id = ?) 
                   AND (lrn = ? OR (email = ? AND email != "") OR full_name = ?)
@@ -1311,6 +1324,10 @@ try {
             $existingSp = $spFind->fetch(PDO::FETCH_ASSOC);
 
             if ($existingSp) {
+                $preserveExistingTeacher = (!$explicitTeacherProvided && !empty($existingSp['teacher_id']));
+                $finalTeacherId = $preserveExistingTeacher ? (int)$existingSp['teacher_id'] : $teacherId;
+                $finalTeacherUsername = $preserveExistingTeacher ? ($existingSp['teacher_username'] ?? $teacherUsername) : $teacherUsername;
+                $finalTeacherName = $preserveExistingTeacher ? ($existingSp['teacher_name'] ?? $teacherName) : $teacherName;
                 
                 $stUpd = $pdo->prepare('
                     UPDATE student_profiles 
@@ -1357,9 +1374,9 @@ try {
                     $address !== '' ? $address : null,
                     $guardian !== '' ? $guardian : null,
                     $guardianContact !== '' ? $guardianContact : null,
-                    $teacherId,
-                    $teacherUsername,
-                    $teacherName,
+                    $finalTeacherId,
+                    $finalTeacherUsername,
+                    $finalTeacherName,
                     $status === 'active' ? 'active' : 'inactive',
                     (int)$existingSp['id']
                 ]);

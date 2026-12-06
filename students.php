@@ -35,6 +35,9 @@ try {
     requireAuth();
 
     if ($method === 'GET') {
+        header('Cache-Control: no-cache, no-store, must-revalidate');
+        header('Pragma: no-cache');
+        header('Expires: 0');
         
         if (isset($_GET['me']) && $_GET['me'] == '1') {
             $sessionUser = getCurrentUserSession();
@@ -293,7 +296,7 @@ try {
                     $teacherTrack = trim($tInfo['track'] ?? '');
                 }
             } elseif ($teacherUser !== '') {
-                $tQuery = $pdo->prepare('SELECT section_assignment, track FROM users WHERE username = ? LIMIT 1');
+                $tQuery = $pdo->prepare('SELECT section_assignment, track FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
                 $tQuery->execute([$teacherUser]);
                 $tInfo = $tQuery->fetch(PDO::FETCH_ASSOC);
                 if ($tInfo) {
@@ -305,9 +308,9 @@ try {
             $stmt = $pdo->prepare($enrichedSelect . '
                 WHERE (
                     (sp.teacher_id = ? AND sp.teacher_id > 0) 
-                    OR (sp.teacher_username = ? AND sp.teacher_username != "")
-                    OR (? != "" AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
-                    OR (? != "" AND sp.section = ? AND (? = "" OR sp.track = ?))
+                    OR (LOWER(TRIM(sp.teacher_username)) = LOWER(TRIM(?)) AND TRIM(?) != "")
+                    OR (? != "" AND (sp.teacher_name LIKE ? OR LOWER(TRIM(sp.teacher_name)) = LOWER(TRIM(?))))
+                    OR (? != "" AND LOWER(TRIM(sp.section)) = LOWER(TRIM(?)) AND (? = "" OR LOWER(TRIM(sp.track)) = LOWER(TRIM(?))))
                 )
                 AND (sp.full_name != ? OR ? = "")
                 GROUP BY sp.id
@@ -315,6 +318,7 @@ try {
             ');
             $stmt->execute([
                 $teacherId,
+                $teacherUser,
                 $teacherUser,
                 $teacherName,
                 "%{$teacherName}%",
@@ -448,9 +452,13 @@ try {
         $guardian = trim($input['guardian'] ?? ($input['parent'] ?? ''));
         $guardianContact = trim($input['guardianContact'] ?? ($input['guardian_contact'] ?? ''));
         $photo = trim($input['photo'] ?? '');
-        $teacherId = isset($input['teacherId']) ? (int)$input['teacherId'] : (isset($input['teacher_id']) ? (int)$input['teacher_id'] : ($actor['role'] === 'teacher' ? $actor['userId'] : null));
-        $teacherUsername = trim($input['teacherUsername'] ?? ($input['teacher_username'] ?? ($actor['role'] === 'teacher' ? $actor['username'] : '')));
-        $teacherName = trim($input['teacherName'] ?? ($input['teacher_name'] ?? ($actor['role'] === 'teacher' ? ($actor['displayName'] ?? $actor['username']) : '')));
+        $isActorTeacher = in_array(strtolower(trim((string)($actor['role'] ?? ''))), ['teacher', 'adviser', 'monitor', 'coordinator'], true);
+        $rawTeacherId = isset($input['teacherId']) ? (int)$input['teacherId'] : (isset($input['teacher_id']) ? (int)$input['teacher_id'] : 0);
+        $teacherId = $rawTeacherId > 0 ? $rawTeacherId : ($isActorTeacher ? (int)($actor['userId'] ?? 0) : null);
+        $rawTeacherUsername = trim((string)($input['teacherUsername'] ?? ($input['teacher_username'] ?? '')));
+        $teacherUsername = $rawTeacherUsername !== '' ? $rawTeacherUsername : ($isActorTeacher ? (string)($actor['username'] ?? '') : '');
+        $rawTeacherName = trim((string)($input['teacherName'] ?? ($input['teacher_name'] ?? '')));
+        $teacherName = $rawTeacherName !== '' ? $rawTeacherName : ($isActorTeacher ? (string)($actor['displayName'] ?? ($actor['username'] ?? '')) : '');
 
         if ($fullName === '' || $lrn === '') {
             jsonError('First name, last name, and LRN are required.');
@@ -485,7 +493,7 @@ try {
         }
 
         if ((!$teacherId || $teacherId <= 0) && $teacherUsername !== '') {
-            $tCheck2 = $pdo->prepare('SELECT id, full_name, username, section_assignment, track FROM users WHERE username = ? OR email = ? LIMIT 1');
+            $tCheck2 = $pdo->prepare('SELECT id, full_name, username, section_assignment, track FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) OR LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1');
             $tCheck2->execute([$teacherUsername, $teacherUsername]);
             $tRow2 = $tCheck2->fetch();
             if ($tRow2) {
