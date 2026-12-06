@@ -244,6 +244,7 @@ function requireAuth(array $allowedRoles = []): array
 
     $input = getJsonInput();
     $user = null;
+    $resolvedDbUser = null;
 
     // Check if request headers or payload explicitly specify an actor
     $actorCandidates = [
@@ -268,6 +269,7 @@ function requireAuth(array $allowedRoles = []): array
             $pdo = getConnection();
             $dbUser = lookupUserByUsernameOrId($pdo, $reqActor, $reqActorId);
             if ($dbUser && $checkRoleAllowed($dbUser['role'], $allowedRoles)) {
+                $resolvedDbUser = $dbUser;
                 $user = [
                     'id'       => (int)$dbUser['id'],
                     'username' => $dbUser['username'],
@@ -317,6 +319,7 @@ function requireAuth(array $allowedRoles = []): array
                 $pdo = getConnection();
                 $dbUser = lookupUserByUsernameOrId($pdo, $reqUsername, $reqUserId);
                 if ($dbUser && $checkRoleAllowed($dbUser['role'], $allowedRoles)) {
+                    $resolvedDbUser = $dbUser;
                     $user = [
                         'id'       => (int)$dbUser['id'],
                         'username' => $dbUser['username'],
@@ -347,12 +350,15 @@ function requireAuth(array $allowedRoles = []): array
     // Verify account is still active in the database (forces immediate logout when deactivated)
     if ($user && strtolower(trim((string)($user['username'] ?? ''))) !== 'guest') {
         try {
-            $statusPdo = getConnection();
-            $liveUser = lookupUserByUsernameOrId(
-                $statusPdo,
-                (string)($user['username'] ?? ''),
-                (int)($user['id'] ?? 0)
-            );
+            $liveUser = $resolvedDbUser;
+            if (!$liveUser) {
+                $statusPdo = getConnection();
+                $liveUser = lookupUserByUsernameOrId(
+                    $statusPdo,
+                    (string)($user['username'] ?? ''),
+                    (int)($user['id'] ?? 0)
+                );
+            }
             if ($liveUser) {
                 $liveStatus = strtolower(trim((string)($liveUser['status'] ?? 'active')));
                 if ($liveStatus !== 'active') {
@@ -379,6 +385,15 @@ function requireAuth(array $allowedRoles = []): array
     if (!empty($allowedRoles) && $user && !$checkRoleAllowed($user['role'] ?? '', $allowedRoles)) {
         jsonError('Unauthorized access for this role.', 403);
     }
+
+    // Release PHP session file lock on read-only requests so concurrent fetches & button clicks don't queue
+    if (
+        session_status() === PHP_SESSION_ACTIVE
+        && in_array(strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')), ['GET', 'HEAD'], true)
+    ) {
+        @session_write_close();
+    }
+
     return $user ?? ['username' => 'guest', 'role' => 'guest'];
 }
 
