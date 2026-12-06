@@ -165,6 +165,16 @@ try {
         }
 
         $actor = actorFromRequest($input);
+        $evalEligibility = evaluateStudentEvaluationEligibility($pdo, [
+            'student_id'   => (int)($input['studentId'] ?? ($input['student_id'] ?? 0)),
+            'student_name' => $studentName,
+            'username'     => $username,
+        ]);
+        if (empty($evalEligibility['eligible'])) {
+            $missingDesc = implode('; ', $evalEligibility['missing'] ?? ['Incomplete requirements']);
+            logAudit($pdo, $actor['username'], $actor['userId'] ?? null, 'LOCKED_EVALUATION_BLOCKED', 'evaluation', (int)($input['studentId'] ?? 0), 'failed', "Evaluation blocked for {$studentName} until completion: {$missingDesc}");
+            jsonError("Evaluation locked: learner must complete all immersion requirements first ({$missingDesc}).", 403);
+        }
         $evaluatorId = $actor['userId'] ? (int)$actor['userId'] : 2;
         $evaluatorName = $actor['username'] ? $actor['username'] : 'Coordinator';
 

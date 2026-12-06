@@ -285,6 +285,17 @@ try {
             }
         }
 
+        $evalEligibility = evaluateStudentEvaluationEligibility($pdo, [
+            'student_id'   => $studentId,
+            'student_name' => trim((string)($input['studentName'] ?? ($input['student_name'] ?? ''))),
+            'username'     => trim((string)($input['username'] ?? '')),
+        ]);
+        if (empty($evalEligibility['eligible'])) {
+            $missingDesc = implode('; ', $evalEligibility['missing'] ?? ['Incomplete requirements']);
+            logAudit($pdo, $actor['username'], $actor['id'] ?? null, 'LOCKED_APPRAISAL_BLOCKED', 'evaluation', $studentId, 'failed', "Supervisor evaluation blocked until completion: {$missingDesc}");
+            jsonError("Evaluation locked: learner must complete all immersion requirements first ({$missingDesc}).", 403);
+        }
+
         $scores = [];
         foreach (SUPERVISOR_CRITERIA as $criterion) {
             

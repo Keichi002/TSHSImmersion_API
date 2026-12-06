@@ -305,6 +305,17 @@ try {
             jsonError('Teachers may only submit evaluations under their own ID.', 403);
         }
 
+        $evalEligibility = evaluateStudentEvaluationEligibility($pdo, [
+            'student_id'   => $studentId,
+            'student_name' => trim((string)($input['studentName'] ?? ($input['student_name'] ?? ''))),
+            'username'     => trim((string)($input['username'] ?? '')),
+        ]);
+        if (empty($evalEligibility['eligible'])) {
+            $missingDesc = implode('; ', $evalEligibility['missing'] ?? ['Incomplete requirements']);
+            logAudit($pdo, $actor['username'], $actor['id'] ?? null, 'LOCKED_TEACHER_EVAL_BLOCKED', 'evaluation', $studentId, 'failed', "Teacher evaluation blocked until completion: {$missingDesc}");
+            jsonError("Evaluation locked: learner must complete all immersion requirements first ({$missingDesc}).", 403);
+        }
+
         $scores = [];
         foreach (TEACHER_CRITERIA as $criterion) {
             $camel  = lcfirst(str_replace('_', '', ucwords($criterion, '_')));

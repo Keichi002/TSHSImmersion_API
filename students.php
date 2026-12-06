@@ -152,6 +152,8 @@ try {
                 }
                 $row['portal_username'] = $authUsername;
                 $row['has_face_registered'] = (!empty($row['face_descriptor']) || (!empty($sfRow['face_descriptor']))) ? 1 : 0;
+                $enrichedMe = attachEvaluationEligibilityToStudentRows($pdo, [$row]);
+                $row = $enrichedMe[0] ?? $row;
             }
 
             jsonSuccess($row ? [$row] : []);
@@ -252,7 +254,8 @@ try {
             $stmt->execute($whereParams);
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if ($row) {
-                jsonSuccess([$row]);
+                $enrichedRows = attachEvaluationEligibilityToStudentRows($pdo, [$row]);
+                jsonSuccess($enrichedRows);
             } else {
                 jsonSuccess([]);
             }
@@ -327,7 +330,7 @@ try {
                 $teacherName
             ]);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-            jsonSuccess($rows);
+            jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
         }
 
         $supervisorId = isset($_GET['supervisor_id']) ? (int)$_GET['supervisor_id'] : (isset($_GET['supervisorId']) ? (int)$_GET['supervisorId'] : 0);
@@ -364,7 +367,7 @@ try {
             ');
             $stmt->execute($supParams);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-            jsonSuccess($rows);
+            jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
         }
 
         if ($company !== '') {
@@ -376,7 +379,7 @@ try {
             ');
             $stmt->execute([$company, "%{$company}%"]);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-            jsonSuccess($rows);
+            jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
         }
 
         $schoolYearFilter = trim($_GET['school_year'] ?? ($_GET['schoolYear'] ?? ''));
@@ -408,7 +411,7 @@ try {
         $stmt = $pdo->prepare($query);
         $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-        jsonSuccess($rows);
+        jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
     }
 
     if ($method === 'POST') {

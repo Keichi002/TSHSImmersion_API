@@ -2277,4 +2277,446 @@ function reconcileAcknowledgedPartnerMoas(PDO $pdo): int
     return $updated;
 }
 
+function normalizeRequirementDocName(string $name): string
+{
+    $clean = strtolower(trim($name));
+    $clean = str_replace(["'", "’", "`"], '', $clean);
+    $clean = preg_replace('/\s+/', ' ', $clean) ?? $clean;
+    if ($clean === 'parents consent') {
+        return 'parent consent';
+    }
+    return $clean;
+}
+
+/**
+ * Compute authoritative immersion completion status for one or more student_profiles rows.
+ * Used both by api/students.php GET enrichment and backend POST evaluation gates.
+ */
+function attachEvaluationEligibilityToStudentRows(PDO $pdo, array $rows): array
+{
+    if (empty($rows)) {
+        return [];
+    }
+
+    $requiredDocsMap = [
+        'application letter'   => 'Application Letter',
+        'resume'               => 'Resume',
+        'barangay clearance'   => 'Barangay Clearance',
+        'police clearance'     => 'Police Clearance',
+        'mayors clearance'     => "Mayor's Clearance",
+        'medical certificate'  => 'Medical Certificate',
+        'parent consent'       => 'Parent Consent',
+        'industry assignment'  => 'Industry Assignment',
+    ];
+
+    $spIds = [];
+    $userIds = [];
+    $lowerKeys = [];
+    $rowKeys = [];
+
+    foreach ($rows as $idx => $row) {
+        $spId = (int)($row['id'] ?? 0);
+        $userId = (int)($row['user_id'] ?? 0);
+        $portalUser = strtolower(trim((string)($row['portal_username'] ?? ($row['username'] ?? ''))));
+        $email = strtolower(trim((string)($row['email'] ?? '')));
+        $fullName = strtolower(trim((string)($row['full_name'] ?? ($row['student_name'] ?? ''))));
+
+        if ($spId > 0) $spIds[$spId] = $spId;
+        if ($userId > 0) $userIds[$userId] = $userId;
+
+        $keys = [];
+        if ($spId > 0) $keys[(string)$spId] = true;
+        if ($userId > 0) $keys[(string)$userId] = true;
+        if ($portalUser !== '') $keys[$portalUser] = true;
+        if ($email !== '') {
+            $keys[$email] = true;
+            $atPos = strpos($email, '@');
+            if ($atPos !== false && $atPos > 0) {
+                $keys[substr($email, 0, $atPos)] = true;
+            }
+        }
+        if ($fullName !== '') $keys[$fullName] = true;
+
+        foreach (array_keys($keys) as $k) {
+            $lowerKeys[$k] = $k;
+        }
+        $rowKeys[$idx] = array_keys($keys);
+    }
+
+    $allIds = array_values(array_unique(array_merge(array_values($spIds), array_values($userIds))));
+    $allStrings = array_values($lowerKeys);
+
+    // 1. Approved pre-immersion documents
+    $approvedDocsRows = [];
+    if (!empty($allStrings)) {
+        try {
+            $ph = implode(',', array_fill(0, count($allStrings), '?'));
+            $stmt = $pdo->prepare("
+                SELECT LOWER(TRIM(COALESCE(user_id, ''))) AS uid_key,
+                       LOWER(TRIM(COALESCE(student_name, ''))) AS sname_key,
+                       document_name, file_name
+                FROM files
+                WHERE LOWER(TRIM(COALESCE(status, ''))) = 'approved'
+                  AND (LOWER(TRIM(COALESCE(user_id, ''))) IN ({$ph}) OR LOWER(TRIM(COALESCE(student_name, ''))) IN ({$ph}))
+            ");
+            $stmt->execute(array_merge($allStrings, $allStrings));
+            $approvedDocsRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {
+            $approvedDocsRows = [];
+        }
+    }
+
+    // 2. Non-absent DTR records (deduplicated per row id per student)
+    $dtrRows = [];
+    if (!empty($allIds) || !empty($allStrings)) {
+        try {
+            $conds = [];
+            $params = [];
+            if (!empty($allIds)) {
+                $phId = implode(',', array_fill(0, count($allIds), '?'));
+                $conds[] = "student_id IN ({$phId})";
+                $params = array_merge($params, $allIds);
+            }
+            if (!empty($allStrings)) {
+                $phStr = implode(',', array_fill(0, count($allStrings), '?'));
+                $conds[] = "LOWER(TRIM(COALESCE(username, ''))) IN ({$phStr})";
+                $conds[] = "LOWER(TRIM(COALESCE(student_name, ''))) IN ({$phStr})";
+                $params = array_merge($params, $allStrings, $allStrings);
+            }
+            $stmt = $pdo->prepare("
+                SELECT id, student_id,
+                       LOWER(TRIM(COALESCE(username, ''))) AS u_key,
+                       LOWER(TRIM(COALESCE(student_name, ''))) AS sn_key,
+                       COALESCE(hours_rendered, 0) AS hours_rendered
+                FROM dtr_records
+                WHERE LOWER(TRIM(COALESCE(status, ''))) != 'absent'
+                  AND (" . implode(' OR ', $conds) . ")
+            ");
+            $stmt->execute($params);
+            $dtrRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {
+            $dtrRows = [];
+        }
+    }
+
+    // 3. Accomplishment journals (excluding draft / returned)
+    $journalRows = [];
+    if (!empty($allStrings)) {
+        try {
+            $phStr = implode(',', array_fill(0, count($allStrings), '?'));
+            $stmt = $pdo->prepare("
+                SELECT id,
+                       LOWER(TRIM(COALESCE(username, ''))) AS u_key,
+                       LOWER(TRIM(COALESCE(student_name, ''))) AS sn_key
+                FROM accomplishment_journals
+                WHERE LOWER(TRIM(COALESCE(status, ''))) NOT IN ('returned', 'draft')
+                  AND (LOWER(TRIM(COALESCE(username, ''))) IN ({$phStr}) OR LOWER(TRIM(COALESCE(student_name, ''))) IN ({$phStr}))
+            ");
+            $stmt->execute(array_merge($allStrings, $allStrings));
+            $journalRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {
+            $journalRows = [];
+        }
+    }
+
+    // 4. Portfolio reflection essays
+    $reflectionRows = [];
+    if (!empty($allIds) || !empty($allStrings)) {
+        try {
+            $conds = [];
+            $params = [];
+            if (!empty($allIds)) {
+                $phId = implode(',', array_fill(0, count($allIds), '?'));
+                $conds[] = "student_id IN ({$phId})";
+                $params = array_merge($params, $allIds);
+            }
+            if (!empty($allStrings)) {
+                $phStr = implode(',', array_fill(0, count($allStrings), '?'));
+                $conds[] = "LOWER(TRIM(COALESCE(username, ''))) IN ({$phStr})";
+                $params = array_merge($params, $allStrings);
+            }
+            $stmt = $pdo->prepare("
+                SELECT student_id, LOWER(TRIM(COALESCE(username, ''))) AS u_key
+                FROM portfolio_reflections
+                WHERE TRIM(COALESCE(reflection_text, '')) != ''
+                  AND (" . implode(' OR ', $conds) . ")
+            ");
+            $stmt->execute($params);
+            $reflectionRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {
+            $reflectionRows = [];
+        }
+    }
+
+    // 5. Required clearance Teacher Activities + completed submissions
+    $requiredTeacherActs = [];
+    $actSubRows = [];
+    try {
+        $taStmt = $pdo->query("
+            SELECT id, teacher_id, LOWER(TRIM(COALESCE(teacher_username, ''))) AS tu,
+                   LOWER(TRIM(COALESCE(target_type, 'all'))) AS target_type,
+                   COALESCE(target_value, '') AS target_value
+            FROM teacher_activities
+            WHERE status = 'active' AND required_for_clearance = 1
+        ");
+        $requiredTeacherActs = $taStmt ? $taStmt->fetchAll(PDO::FETCH_ASSOC) : [];
+        if (!empty($requiredTeacherActs)) {
+            $actIds = array_map(fn($a) => (int)$a['id'], $requiredTeacherActs);
+            $phAct = implode(',', array_fill(0, count($actIds), '?'));
+            $subStmt = $pdo->prepare("
+                SELECT activity_id, student_id, LOWER(TRIM(COALESCE(student_username, ''))) AS su
+                FROM activity_submissions
+                WHERE activity_id IN ({$phAct})
+                  AND LOWER(TRIM(COALESCE(status, ''))) IN ('submitted', 'reviewed', 'approved')
+            ");
+            $subStmt->execute($actIds);
+            $actSubRows = $subStmt->fetchAll(PDO::FETCH_ASSOC);
+        }
+    } catch (Throwable $e) {
+        $requiredTeacherActs = [];
+        $actSubRows = [];
+    }
+
+    foreach ($rows as $idx => &$row) {
+        $spId = (int)($row['id'] ?? 0);
+        $userId = (int)($row['user_id'] ?? 0);
+        $keysLookup = array_flip($rowKeys[$idx]);
+
+        // Deployment check
+        $company = trim((string)($row['company_assignment'] ?? ($row['company'] ?? '')));
+        $isDeployed = ($company !== '' && !in_array(strtolower($company), ['not assigned', 'unassigned', 'none', 'n/a', 'pending'], true));
+
+        // Approved docs check
+        $approvedDocSet = [];
+        foreach ($approvedDocsRows as $dr) {
+            $uKey = $dr['uid_key'] ?? '';
+            $snKey = $dr['sname_key'] ?? '';
+            if (($uKey !== '' && isset($keysLookup[$uKey])) || ($snKey !== '' && isset($keysLookup[$snKey]))) {
+                $norm = normalizeRequirementDocName((string)($dr['document_name'] ?? ($dr['file_name'] ?? '')));
+                if (isset($requiredDocsMap[$norm])) {
+                    $approvedDocSet[$norm] = true;
+                }
+            }
+        }
+        $approvedDocsCount = count($approvedDocSet);
+        $requiredDocsTotal = count($requiredDocsMap);
+
+        // Immersion hours check
+        $seenDtrIds = [];
+        $dtrHoursSum = 0.0;
+        foreach ($dtrRows as $dtr) {
+            $did = (int)($dtr['id'] ?? 0);
+            if ($did > 0 && isset($seenDtrIds[$did])) {
+                continue;
+            }
+            $dStId = (int)($dtr['student_id'] ?? 0);
+            $dUser = $dtr['u_key'] ?? '';
+            $dName = $dtr['sn_key'] ?? '';
+            $matches = (($spId > 0 && $dStId === $spId)
+                || ($userId > 0 && $dStId === $userId)
+                || ($dUser !== '' && isset($keysLookup[$dUser]))
+                || ($dName !== '' && isset($keysLookup[$dName])));
+            if ($matches) {
+                if ($did > 0) $seenDtrIds[$did] = true;
+                $dtrHoursSum += (float)($dtr['hours_rendered'] ?? 0);
+            }
+        }
+        if ($dtrHoursSum <= 0 && !empty($row['hours_rendered'])) {
+            $dtrHoursSum = (float)$row['hours_rendered'];
+        }
+        $dtrHoursSum = round($dtrHoursSum, 2);
+
+        // Daily journals check
+        $seenJournalIds = [];
+        foreach ($journalRows as $jr) {
+            $jid = (int)($jr['id'] ?? 0);
+            $jUser = $jr['u_key'] ?? '';
+            $jName = $jr['sn_key'] ?? '';
+            if (($jUser !== '' && isset($keysLookup[$jUser])) || ($jName !== '' && isset($keysLookup[$jName]))) {
+                $seenJournalIds[$jid > 0 ? $jid : count($seenJournalIds) + 1] = true;
+            }
+        }
+        $journalsCount = count($seenJournalIds);
+
+        // Portfolio reflection check
+        $hasReflection = false;
+        foreach ($reflectionRows as $rr) {
+            $rStId = (int)($rr['student_id'] ?? 0);
+            $rUser = $rr['u_key'] ?? '';
+            if (($spId > 0 && $rStId === $spId)
+                || ($userId > 0 && $rStId === $userId)
+                || ($rUser !== '' && isset($keysLookup[$rUser]))) {
+                $hasReflection = true;
+                break;
+            }
+        }
+
+        // Required Teacher Activities check
+        $studentTeacherId = (int)($row['teacher_id'] ?? 0);
+        $studentTeacherUser = strtolower(trim((string)($row['teacher_username'] ?? '')));
+        $studentTrack = strtolower(trim((string)($row['track'] ?? '')));
+        $studentStrand = strtolower(trim((string)($row['strand'] ?? '')));
+        $studentSection = strtolower(trim((string)($row['section'] ?? '')));
+
+        $applicableActIds = [];
+        foreach ($requiredTeacherActs as $ta) {
+            $taTid = (int)($ta['teacher_id'] ?? 0);
+            $taTuser = $ta['tu'] ?? '';
+            if ($studentTeacherId > 0 || $studentTeacherUser !== '') {
+                $teacherMatches = (($studentTeacherId > 0 && $taTid === $studentTeacherId)
+                    || ($studentTeacherUser !== '' && $taTuser === $studentTeacherUser));
+                if (!$teacherMatches) {
+                    continue;
+                }
+            }
+
+            $tType = $ta['target_type'] ?: 'all';
+            $tValRaw = trim((string)($ta['target_value'] ?? ''));
+            $tValLower = strtolower($tValRaw);
+            $targetsStudent = false;
+
+            if ($tType === 'all' || $tType === '') {
+                $targetsStudent = true;
+            } elseif ($tType === 'strand') {
+                $targetsStudent = ($tValLower !== '' && ($tValLower === $studentTrack || $tValLower === $studentStrand));
+            } elseif ($tType === 'section') {
+                $targetsStudent = ($tValLower !== '' && $tValLower === $studentSection);
+            } elseif ($tType === 'selected_students') {
+                $tokens = array_filter(array_map(fn($x) => strtolower(trim($x)), explode(',', $tValRaw)));
+                foreach ($tokens as $tok) {
+                    if (isset($keysLookup[$tok])) {
+                        $targetsStudent = true;
+                        break;
+                    }
+                }
+            }
+            if ($targetsStudent) {
+                $applicableActIds[(int)$ta['id']] = true;
+            }
+        }
+
+        $reqActTotal = count($applicableActIds);
+        $completedActSet = [];
+        if ($reqActTotal > 0) {
+            foreach ($actSubRows as $sub) {
+                $aid = (int)($sub['activity_id'] ?? 0);
+                if (!isset($applicableActIds[$aid])) {
+                    continue;
+                }
+                $sStId = (int)($sub['student_id'] ?? 0);
+                $sUser = $sub['su'] ?? '';
+                if (($spId > 0 && $sStId === $spId)
+                    || ($userId > 0 && $sStId === $userId)
+                    || ($sUser !== '' && isset($keysLookup[$sUser]))) {
+                    $completedActSet[$aid] = true;
+                }
+            }
+        }
+        $reqActDone = count($completedActSet);
+
+        $missing = [];
+        if (!$isDeployed) {
+            $missing[] = 'Host Company deployment pending';
+        }
+        if ($approvedDocsCount < $requiredDocsTotal) {
+            $missing[] = "Pre-Immersion Documents ({$approvedDocsCount}/{$requiredDocsTotal} approved)";
+        }
+        if ($dtrHoursSum < 80.0) {
+            $hrsFormatted = rtrim(rtrim(number_format($dtrHoursSum, 1, '.', ''), '0'), '.');
+            $missing[] = "Immersion Hours ({$hrsFormatted}/80 hrs)";
+        }
+        if ($journalsCount < 10) {
+            $missing[] = "Daily Learning Journals ({$journalsCount}/10 completed)";
+        }
+        if (!$hasReflection) {
+            $missing[] = 'Portfolio Reflection Essay not submitted';
+        }
+        if ($reqActTotal > 0 && $reqActDone < $reqActTotal) {
+            $missing[] = "Required Teacher Activities ({$reqActDone}/{$reqActTotal} completed)";
+        }
+
+        $eligible = empty($missing);
+        $row['evaluation_eligible'] = $eligible ? 1 : 0;
+        $row['evaluationEligible'] = $eligible;
+        $row['evaluationMissing'] = $missing;
+        $row['evaluationChecklist'] = [
+            'isDeployed'                  => $isDeployed,
+            'approvedDocs'                => $approvedDocsCount,
+            'requiredDocsTotal'           => $requiredDocsTotal,
+            'hoursRendered'               => $dtrHoursSum,
+            'hoursRequired'               => 80,
+            'journalsCount'               => $journalsCount,
+            'journalsRequired'            => 10,
+            'hasReflection'               => $hasReflection,
+            'requiredActivitiesTotal'     => $reqActTotal,
+            'requiredActivitiesCompleted' => $reqActDone,
+        ];
+    }
+    unset($row);
+
+    return $rows;
+}
+
+/**
+ * Evaluate whether a single student has completed all immersion requirements before
+ * supervisor or teacher evaluation can be submitted.
+ */
+function evaluateStudentEvaluationEligibility(PDO $pdo, array $studentRef): array
+{
+    $studentId = (int)($studentRef['student_id'] ?? ($studentRef['studentId'] ?? ($studentRef['id'] ?? 0)));
+    $username = trim((string)($studentRef['username'] ?? ($studentRef['student_username'] ?? '')));
+    $studentName = trim((string)($studentRef['student_name'] ?? ($studentRef['studentName'] ?? ($studentRef['full_name'] ?? ''))));
+
+    $spRow = null;
+    try {
+        $stmt = $pdo->prepare("
+            SELECT sp.*, u.username AS portal_username
+            FROM student_profiles sp
+            LEFT JOIN users u ON u.id = sp.user_id
+            WHERE (? > 0 AND (sp.id = ? OR sp.user_id = ?))
+               OR (? != '' AND (LOWER(TRIM(COALESCE(u.username, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.email, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.full_name, ''))) = LOWER(TRIM(?))))
+               OR (? != '' AND LOWER(TRIM(COALESCE(sp.full_name, ''))) = LOWER(TRIM(?)))
+            ORDER BY (? > 0 AND sp.id = ?) DESC
+            LIMIT 1
+        ");
+        $stmt->execute([
+            $studentId, $studentId, $studentId,
+            $username, $username, $username, $username,
+            $studentName, $studentName,
+            $studentId, $studentId,
+        ]);
+        $spRow = $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    } catch (Throwable $e) {
+        $spRow = null;
+    }
+
+    if (!$spRow) {
+        $spRow = [
+            'id'                 => $studentId,
+            'user_id'            => 0,
+            'full_name'          => $studentName,
+            'portal_username'    => $username,
+            'email'              => '',
+            'company_assignment' => '',
+            'hours_rendered'     => 0,
+            'track'              => '',
+            'strand'             => '',
+            'section'            => '',
+            'teacher_id'         => 0,
+            'teacher_username'   => '',
+        ];
+    }
+
+    $enriched = attachEvaluationEligibilityToStudentRows($pdo, [$spRow]);
+    $first = $enriched[0] ?? [];
+    return [
+        'eligible'  => !empty($first['evaluationEligible']),
+        'missing'   => $first['evaluationMissing'] ?? ['Student completion records not verified'],
+        'checklist' => $first['evaluationChecklist'] ?? [],
+        'student'   => $first,
+    ];
+}
+
+
+
 
