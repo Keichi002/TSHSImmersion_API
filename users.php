@@ -28,6 +28,48 @@ function formatRole(string $role): string
     };
 }
 
+function findConflictingCompanyMonitor(PDO $pdo, array $assignedCompanies, int $excludeUserId = 0): ?array
+{
+    $wantedMap = [];
+    foreach ($assignedCompanies as $comp) {
+        $clean = trim((string)$comp);
+        if ($clean === '') continue;
+        $wantedMap[strtolower($clean)] = $clean;
+    }
+    if (empty($wantedMap)) {
+        return null;
+    }
+
+    $stmt = $pdo->prepare("
+        SELECT id, full_name, username, role, sub_role, company_assignment, status
+        FROM users
+        WHERE (
+            LOWER(TRIM(role)) IN ('teacher', 'adviser', 'monitor')
+            OR LOWER(TRIM(COALESCE(sub_role, ''))) = 'monitor'
+        )
+        AND LOWER(TRIM(COALESCE(status, 'active'))) NOT IN ('inactive', 'deleted', 'suspended')
+        AND id != ?
+        AND company_assignment IS NOT NULL
+        AND TRIM(company_assignment) != ''
+    ");
+    $stmt->execute([$excludeUserId]);
+    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    foreach ($rows as $row) {
+        $existingCompanies = parseCompanyAssignmentList($row['company_assignment'] ?? '');
+        foreach ($existingCompanies as $existingComp) {
+            $key = strtolower(trim((string)$existingComp));
+            if ($key !== '' && isset($wantedMap[$key])) {
+                return [
+                    'company' => $wantedMap[$key],
+                    'owner' => $row
+                ];
+            }
+        }
+    }
+    return null;
+}
+
 function resolvePhpCliBinary(): ?string
 {
     $isWin = PHP_OS_FAMILY === 'Windows';
@@ -1096,6 +1138,15 @@ try {
         if ($role === 'monitor' && $companyAssignment === '') {
             jsonError('At least one Partner Host Company Assignment is required for Teacher Monitor accounts.', 400, ['field' => 'companyAssignment']);
         }
+        if ($isTeacherOrMonitorRole && $companyAssignment !== '' && strtolower(trim((string)$status)) === 'active') {
+            $assignedList = parseCompanyAssignmentList($companyAssignment);
+            $conflict = findConflictingCompanyMonitor($pdo, $assignedList, 0);
+            if ($conflict) {
+                $owner = $conflict['owner'];
+                $compLabel = $conflict['company'];
+                jsonError("Partner company '{$compLabel}' already has an assigned monitor ({$owner['full_name']} - @{$owner['username']}). Only 1 monitor is allowed per company.", 409, ['field' => 'companyAssignment']);
+            }
+        }
         if ($role === 'supervisor') {
             if ($companyAssignment === '') {
                 jsonError('Company Assignment is required for Supervisor accounts.');
@@ -1528,6 +1579,15 @@ try {
 
         if ($role === 'monitor' && ($companyAssignment === null || trim((string)$companyAssignment) === '')) {
             jsonError('At least one Partner Host Company Assignment is required for Teacher Monitor accounts.', 400, ['field' => 'companyAssignment']);
+        }
+        if ($isTeacherOrMonitorEdit && !empty($companyAssignment) && strtolower(trim((string)$status)) === 'active') {
+            $assignedList = parseCompanyAssignmentList($companyAssignment);
+            $conflict = findConflictingCompanyMonitor($pdo, $assignedList, $id);
+            if ($conflict) {
+                $owner = $conflict['owner'];
+                $compLabel = $conflict['company'];
+                jsonError("Partner company '{$compLabel}' already has an assigned monitor ({$owner['full_name']} - @{$owner['username']}). Only 1 monitor is allowed per company.", 409, ['field' => 'companyAssignment']);
+            }
         }
         if ($role === 'supervisor' && !empty($companyAssignment)) {
             $supCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role = "supervisor" AND company_assignment = ? AND status = "active" AND id != ?');
