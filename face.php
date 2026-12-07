@@ -331,41 +331,20 @@ try {
                 try {
                     $updateProfile = $pdo->prepare('
                         UPDATE student_profiles
-                        SET face_descriptor = ?, face_photo = ?, photo = COALESCE(?, photo), face_registered_at = CURRENT_TIMESTAMP
+                        SET face_descriptor = ?, face_photo = ?, face_registered_at = CURRENT_TIMESTAMP
                         WHERE id = ?
                     ');
-                    $updateProfile->execute([$descriptorJson, $facePhoto ?: null, $facePhoto ?: null, $studentId]);
+                    $updateProfile->execute([$descriptorJson, $facePhoto ?: null, $studentId]);
                 } catch (Throwable $spErr) {
                     try {
                         $updateProfileFallback = $pdo->prepare('
                             UPDATE student_profiles
-                            SET face_descriptor = ?, face_photo = ?, photo = COALESCE(?, photo)
+                            SET face_descriptor = ?, face_photo = ?
                             WHERE id = ?
                         ');
-                        $updateProfileFallback->execute([$descriptorJson, $facePhoto ?: null, $facePhoto ?: null, $studentId]);
+                        $updateProfileFallback->execute([$descriptorJson, $facePhoto ?: null, $studentId]);
                     } catch (Throwable $ignored) {}
                 }
-            }
-
-            if (!empty($facePhoto)) {
-                try {
-                    $userId = !empty($student['user_id']) ? (int)$student['user_id'] : 0;
-                    if ($userId > 0) {
-                        $updateUser = $pdo->prepare('
-                            UPDATE users
-                            SET photo = ?
-                            WHERE id = ? AND role = "student"
-                        ');
-                        $updateUser->execute([$facePhoto, $userId]);
-                    } elseif (!empty($username)) {
-                        $updateUser = $pdo->prepare('
-                            UPDATE users
-                            SET photo = ?
-                            WHERE username = ? AND role = "student"
-                        ');
-                        $updateUser->execute([$facePhoto, $username]);
-                    }
-                } catch (Throwable $ignored) {}
             }
 
             $upsertFace = $pdo->prepare('

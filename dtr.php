@@ -127,16 +127,44 @@ try {
 
     function lookupStudentDetails(PDO $pdo, string $username, string $studentName): array {
         $stmt = $pdo->prepare("
-            SELECT sp.id, sp.full_name, sp.lrn, sp.track, sp.company_assignment, sp.placement_status, sp.email,
-                   sp.teacher_id, sp.teacher_username, sp.teacher_name
+            SELECT sp.id, sp.user_id, sp.full_name, sp.lrn, sp.track, sp.section, sp.company_assignment, sp.placement_status, sp.email,
+                   sp.teacher_id, sp.teacher_username, sp.teacher_name, sp.supervisor_id, sp.supervisor_username
             FROM student_profiles sp 
-            WHERE sp.email = ? OR sp.full_name = ? OR sp.lrn = ? OR sp.email LIKE ? OR sp.user_id = (SELECT id FROM users WHERE username = ? LIMIT 1)
+            LEFT JOIN users u ON u.id = sp.user_id
+            WHERE (sp.user_id IS NOT NULL AND LOWER(TRIM(COALESCE(u.username, ''))) = LOWER(TRIM(?)))
+               OR (? != '' AND LOWER(TRIM(COALESCE(sp.email, ''))) = LOWER(TRIM(?)))
+               OR (? != '' AND LOWER(TRIM(COALESCE(sp.full_name, ''))) = LOWER(TRIM(?)))
+               OR (? != '' AND sp.lrn = ?)
+            ORDER BY (LOWER(TRIM(COALESCE(u.username, ''))) = LOWER(TRIM(?))) DESC
             LIMIT 1
         ");
-        $stmt->execute([$username, $studentName, $username, "%{$username}%", $username]);
+        $stmt->execute([$username, $username, $username, $studentName, $studentName, $username, $username, $username]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row) {
             $company = (!empty($row['company_assignment']) && trim($row['company_assignment']) !== '') ? trim($row['company_assignment']) : null;
+            $tId = !empty($row['teacher_id']) ? (int)$row['teacher_id'] : null;
+            $tUser = !empty($row['teacher_username']) ? trim((string)$row['teacher_username']) : null;
+            $tName = !empty($row['teacher_name']) ? trim((string)$row['teacher_name']) : null;
+
+            if ((!$tId || !$tUser) && !empty($row['section'])) {
+                try {
+                    $tStmt = $pdo->prepare("
+                        SELECT id, username, full_name
+                        FROM users
+                        WHERE role IN ('teacher', 'adviser')
+                          AND LOWER(TRIM(COALESCE(section_assignment, ''))) = LOWER(TRIM(?))
+                          AND (? = '' OR LOWER(TRIM(COALESCE(track, ''))) = '' OR LOWER(TRIM(COALESCE(track, ''))) = LOWER(TRIM(?)))
+                        LIMIT 1
+                    ");
+                    $tStmt->execute([$row['section'], $row['track'] ?? '', $row['track'] ?? '']);
+                    if ($tRow = $tStmt->fetch(PDO::FETCH_ASSOC)) {
+                        $tId = $tId ?: (int)$tRow['id'];
+                        $tUser = $tUser ?: $tRow['username'];
+                        $tName = $tName ?: $tRow['full_name'];
+                    }
+                } catch (Throwable $e) {}
+            }
+
             return [
                 'student_id' => (int)$row['id'],
                 'student_name' => $row['full_name'],
@@ -144,9 +172,9 @@ try {
                 'section' => $row['section'] ?? null,
                 'company_name' => $company,
                 'placement_status' => $row['placement_status'] ?? ($company ? 'assigned' : 'unassigned'),
-                'teacher_id' => $row['teacher_id'] ? (int)$row['teacher_id'] : null,
-                'teacher_username' => $row['teacher_username'] ?? null,
-                'teacher_name' => $row['teacher_name'] ?? null
+                'teacher_id' => $tId,
+                'teacher_username' => $tUser,
+                'teacher_name' => $tName
             ];
         }
 
@@ -226,21 +254,50 @@ try {
         }
 
         if ($teacherId > 0 || $teacherUser !== '') {
+            $tSection = '';
+            $tTrack = '';
+            try {
+                if ($teacherId > 0) {
+                    $tq = $pdo->prepare('SELECT section_assignment, track FROM users WHERE id = ? LIMIT 1');
+                    $tq->execute([$teacherId]);
+                } else {
+                    $tq = $pdo->prepare('SELECT section_assignment, track FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+                    $tq->execute([$teacherUser]);
+                }
+                if ($ti = $tq->fetch(PDO::FETCH_ASSOC)) {
+                    $tSection = trim((string)($ti['section_assignment'] ?? ''));
+                    $tTrack = trim((string)($ti['track'] ?? ''));
+                }
+            } catch (Throwable $e) {}
+
             $conditions[] = '(
                 dtr_records.teacher_id = ? 
-                OR (dtr_records.teacher_username = ? AND dtr_records.teacher_username != "")
-                OR dtr_records.student_id IN (SELECT id FROM student_profiles WHERE teacher_id = ? OR teacher_username = ?)
-                OR dtr_records.username IN (SELECT email FROM student_profiles WHERE teacher_id = ? OR teacher_username = ?)
-                OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND (teacher_id = ? OR teacher_username = ?)))
+                OR (dtr_records.teacher_username IS NOT NULL AND dtr_records.teacher_username != "" AND LOWER(TRIM(dtr_records.teacher_username)) = LOWER(TRIM(?)))
+                OR dtr_records.student_id IN (
+                    SELECT id FROM student_profiles
+                    WHERE (teacher_id = ? AND ? > 0)
+                       OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
+                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(TRIM(COALESCE(track, ""))) = LOWER(TRIM(?))))
+                )
+                OR dtr_records.student_id IN (
+                    SELECT user_id FROM student_profiles
+                    WHERE user_id IS NOT NULL AND (
+                        (teacher_id = ? AND ? > 0)
+                        OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
+                        OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(TRIM(COALESCE(track, ""))) = LOWER(TRIM(?))))
+                    )
+                )
+                OR dtr_records.username IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)))
+                OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?))))))
             )';
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
+            array_push(
+                $params,
+                $teacherId, $teacherUser,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack,
+                $teacherId, $teacherId, $teacherUser,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection
+            );
         }
 
         $supervisorId = isset($_GET['supervisor_id']) ? (int)$_GET['supervisor_id'] : (isset($_GET['supervisorId']) ? (int)$_GET['supervisorId'] : 0);
@@ -250,23 +307,47 @@ try {
             if ($supervisorUser === '' && !empty($sessionUser['username'])) $supervisorUser = $sessionUser['username'];
         }
         if ($supervisorId > 0 || $supervisorUser !== '') {
+            $supCompany = $companyName;
+            if ($supCompany === '') {
+                try {
+                    if ($supervisorId > 0) {
+                        $scStmt = $pdo->prepare('SELECT company_assignment FROM users WHERE id = ? LIMIT 1');
+                        $scStmt->execute([$supervisorId]);
+                    } else {
+                        $scStmt = $pdo->prepare('SELECT company_assignment FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+                        $scStmt->execute([$supervisorUser]);
+                    }
+                    $supCompany = trim((string)($scStmt->fetchColumn() ?: ''));
+                } catch (Throwable $e) {}
+            }
+
             $supDtrWhere = [];
             $supDtrParams = [];
             if ($supervisorId > 0) {
                 $supDtrWhere[] = 'dtr_records.student_id IN (SELECT id FROM student_profiles WHERE supervisor_id = ? OR id IN (SELECT student_id FROM student_assignments WHERE supervisor_id = ?))';
                 $supDtrParams[] = $supervisorId;
                 $supDtrParams[] = $supervisorId;
+                $supDtrWhere[] = 'dtr_records.student_id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND supervisor_id = ?)';
+                $supDtrParams[] = $supervisorId;
             }
             if ($supervisorUser !== '') {
-                $supDtrWhere[] = 'dtr_records.student_id IN (SELECT id FROM student_profiles WHERE supervisor_username = ? OR id IN (SELECT student_id FROM student_assignments WHERE supervisor_username = ?))';
+                $supDtrWhere[] = 'dtr_records.student_id IN (SELECT id FROM student_profiles WHERE LOWER(TRIM(COALESCE(supervisor_username, ""))) = LOWER(TRIM(?)) OR id IN (SELECT student_id FROM student_assignments WHERE LOWER(TRIM(COALESCE(supervisor_username, ""))) = LOWER(TRIM(?))))';
                 $supDtrParams[] = $supervisorUser;
                 $supDtrParams[] = $supervisorUser;
             }
-            $conditions[] = '(' . implode(' OR ', $supDtrWhere) . ')';
-            foreach ($supDtrParams as $p) $params[] = $p;
-        }
-
-        if ($companyName !== '') {
+            if ($supCompany !== '') {
+                $supDtrWhere[] = 'LOWER(TRIM(COALESCE(dtr_records.company_name, ""))) = LOWER(TRIM(?))';
+                $supDtrParams[] = $supCompany;
+                $supDtrWhere[] = 'dtr_records.student_id IN (SELECT id FROM student_profiles WHERE LOWER(TRIM(COALESCE(company_assignment, ""))) = LOWER(TRIM(?)))';
+                $supDtrParams[] = $supCompany;
+                $supDtrWhere[] = 'dtr_records.student_id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND LOWER(TRIM(COALESCE(company_assignment, ""))) = LOWER(TRIM(?)))';
+                $supDtrParams[] = $supCompany;
+            }
+            if (!empty($supDtrWhere)) {
+                $conditions[] = '(' . implode(' OR ', $supDtrWhere) . ')';
+                foreach ($supDtrParams as $p) $params[] = $p;
+            }
+        } elseif ($companyName !== '') {
             $conditions[] = '(company_name = ? OR company_name LIKE ?)';
             $params[] = $companyName;
             $params[] = "%{$companyName}%";
@@ -845,13 +926,22 @@ try {
             ]);
         }
 
-        $checkStmt = $pdo->prepare('SELECT id, time_in FROM dtr_records WHERE (username = ? OR student_name = ?) AND shift_date = ? LIMIT 1');
-        $checkStmt->execute([$username, $studentName, $serverDate]);
+        $checkStmt = $pdo->prepare('
+            SELECT id, time_in, time_out
+            FROM dtr_records
+            WHERE ((? > 0 AND student_id = ?) OR LOWER(TRIM(COALESCE(username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(student_name, ""))) = LOWER(TRIM(?)))
+              AND shift_date = ?
+            LIMIT 1
+        ');
+        $checkStmt->execute([(int)$studentId, (int)$studentId, $username, $studentName, $serverDate]);
         $existing = $checkStmt->fetch(PDO::FETCH_ASSOC);
 
         if ($existing && !empty($existing['time_in'])) {
             logAudit($pdo, $username, $studentId, 'FAILED_TIME_IN', 'attendance', (int)$existing['id'], 'failed', "Duplicate Time In attempt on {$serverDate}");
-            jsonError('You have already timed in today.', 400);
+            $dupMsg = !empty($existing['time_out'])
+                ? 'Attendance completed for today: You have already timed in and timed out.'
+                : 'You have already timed in today.';
+            jsonError($dupMsg, 400);
         }
 
         // Check if student was created today or is brand new (zero prior attendance records)
