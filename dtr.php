@@ -54,12 +54,18 @@ try {
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN lrn VARCHAR(50) NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN section VARCHAR(50) NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN total_duration VARCHAR(50) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN am_time_in TIME NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN am_time_out TIME NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN pm_time_in TIME NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN pm_time_out TIME NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN teacher_id INT NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN teacher_username VARCHAR(50) NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN verification_method VARCHAR(50) NOT NULL DEFAULT 'standard'"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN late_reason TEXT NULL AFTER remarks"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN timeout_reason TEXT NULL AFTER late_reason"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN absence_reason TEXT NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN sync_id VARCHAR(100) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN photo_data MEDIUMTEXT NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN school_year VARCHAR(20) NOT NULL DEFAULT '2026-2027'"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN semester VARCHAR(20) NOT NULL DEFAULT '1st Semester'"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN lat_in DECIMAL(10,7) NULL"); } catch (Throwable $e) {}
@@ -621,7 +627,7 @@ try {
                 ]);
             }
 
-            $comp = checkStudentRequirementCompliance($pdo, $username);
+            $comp = checkStudentRequirementCompliance($pdo, $username, $studentName, (int)($sessionUser['id'] ?? 0));
             if (!$comp['compliant']) {
                 jsonError('Access Restricted: You must complete and have all required immersion documents approved before logging shift attendance.', 403, [
                     'complianceGate' => true,

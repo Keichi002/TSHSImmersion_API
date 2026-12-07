@@ -508,7 +508,7 @@ function handleDatabaseException(PDOException $e, string $customMessage = 'Datab
     jsonError($customMessage . ' (' . $msg . ')', 500);
 }
 
-function checkStudentRequirementCompliance(PDO $pdo, string $username): array
+function checkStudentRequirementCompliance(PDO $pdo, string $username, string $studentName = '', int $userId = 0): array
 {
     $requiredDocuments = [
         'Application Letter',
@@ -521,13 +521,36 @@ function checkStudentRequirementCompliance(PDO $pdo, string $username): array
         'Industry Assignment'
     ];
 
-    $stmt = $pdo->prepare("
-        SELECT document_name, file_name, status 
-        FROM files 
-        WHERE (user_id = ? OR student_name = ?)
-    ");
-    $stmt->execute([$username, $username]);
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    $keys = [];
+    if (trim($username) !== '') $keys[] = strtolower(trim($username));
+    if (trim($studentName) !== '') $keys[] = strtolower(trim($studentName));
+    if ($userId > 0) $keys[] = (string)$userId;
+    if (trim($username) !== '' && strpos($username, '@') === false) {
+        try {
+            $spStmt = $pdo->prepare('SELECT sp.id, sp.user_id, sp.full_name, sp.email FROM student_profiles sp LEFT JOIN users u ON u.id = sp.user_id WHERE LOWER(TRIM(COALESCE(u.username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.full_name, ""))) = LOWER(TRIM(?)) LIMIT 1');
+            $spStmt->execute([$username, $studentName ?: $username]);
+            if ($spRow = $spStmt->fetch(PDO::FETCH_ASSOC)) {
+                if (!empty($spRow['id'])) $keys[] = (string)$spRow['id'];
+                if (!empty($spRow['user_id'])) $keys[] = (string)$spRow['user_id'];
+                if (!empty($spRow['full_name'])) $keys[] = strtolower(trim((string)$spRow['full_name']));
+                if (!empty($spRow['email'])) $keys[] = strtolower(trim((string)$spRow['email']));
+            }
+        } catch (Throwable $e) {}
+    }
+    $keys = array_values(array_unique(array_filter($keys)));
+
+    $rows = [];
+    if (!empty($keys)) {
+        $ph = implode(',', array_fill(0, count($keys), '?'));
+        $stmt = $pdo->prepare("
+            SELECT document_name, file_name, status 
+            FROM files 
+            WHERE LOWER(TRIM(COALESCE(user_id, ''))) IN ({$ph})
+               OR LOWER(TRIM(COALESCE(student_name, ''))) IN ({$ph})
+        ");
+        $stmt->execute(array_merge($keys, $keys));
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
 
     $approvedDocs = [];
     foreach ($rows as $row) {
@@ -535,7 +558,7 @@ function checkStudentRequirementCompliance(PDO $pdo, string $username): array
         if ($status === 'approved') {
             $docName = trim($row['document_name'] ?? $row['file_name'] ?? '');
             if ($docName !== '') {
-                $approvedDocs[strtolower($docName)] = true;
+                $approvedDocs[normalizeRequirementDocName($docName)] = true;
             }
         }
     }
@@ -543,7 +566,7 @@ function checkStudentRequirementCompliance(PDO $pdo, string $username): array
     $missing = [];
     $approvedCount = 0;
     foreach ($requiredDocuments as $reqDoc) {
-        $normalized = strtolower($reqDoc);
+        $normalized = normalizeRequirementDocName($reqDoc);
         if (isset($approvedDocs[$normalized])) {
             $approvedCount++;
         } else {
