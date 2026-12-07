@@ -287,9 +287,11 @@ function requireAuth(array $allowedRoles = []): array
         }
     }
 
-    // If still not authorized, check secondary candidates (e.g. form fields, teacher fallbacks)
+    // If still not authorized, check secondary candidates (e.g. form fields, teacher/supervisor fallbacks)
     if (!$user) {
-        $allowTeacherFallback = in_array('teacher', array_map('strtolower', $allowedRoles), true);
+        $normAllowedRoles = array_map('strtolower', $allowedRoles);
+        $allowTeacherFallback = in_array('teacher', $normAllowedRoles, true);
+        $allowSupervisorFallback = in_array('supervisor', $normAllowedRoles, true);
         $usernameCandidates = [
             $input['username'] ?? null,
             $_POST['username'] ?? null,
@@ -309,6 +311,20 @@ function requireAuth(array $allowedRoles = []): array
             $idCandidates[] = $_POST['teacherId'] ?? null;
             $idCandidates[] = $_GET['teacher_id'] ?? null;
             $idCandidates[] = $_GET['teacherId'] ?? null;
+        }
+        if ($allowSupervisorFallback) {
+            $usernameCandidates[] = $input['supervisor_username'] ?? null;
+            $usernameCandidates[] = $input['supervisorUsername'] ?? null;
+            $usernameCandidates[] = $_POST['supervisor_username'] ?? null;
+            $usernameCandidates[] = $_POST['supervisorUsername'] ?? null;
+            $usernameCandidates[] = $_GET['supervisor_username'] ?? null;
+            $usernameCandidates[] = $_GET['supervisorUsername'] ?? null;
+            $idCandidates[] = $input['supervisor_id'] ?? null;
+            $idCandidates[] = $input['supervisorId'] ?? null;
+            $idCandidates[] = $_POST['supervisor_id'] ?? null;
+            $idCandidates[] = $_POST['supervisorId'] ?? null;
+            $idCandidates[] = $_GET['supervisor_id'] ?? null;
+            $idCandidates[] = $_GET['supervisorId'] ?? null;
         }
 
         $reqUsername = firstNonEmptyString($usernameCandidates);
