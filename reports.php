@@ -247,15 +247,18 @@ try {
                 
                 case 'attendance': {
                     $q = '
-                        SELECT d.id, d.student_name, d.username, d.company_name, d.lrn,
-                               COALESCE(NULLIF(d.section, ""), sp.section) AS section,
-                               d.shift_date, d.time_in, d.time_out, d.hours_rendered, d.status,
+                        SELECT d.id, d.student_id, d.student_name, d.username, d.company_name, d.lrn,
+                               COALESCE(NULLIF(d.section, ""), MAX(sp.section)) AS section,
+                               d.shift_date, d.time_in, d.time_out, d.total_duration, d.hours_rendered, d.status,
+                               d.teacher_status, d.supervisor_status,
                                d.location_in, d.location_out, d.lat_in, d.lng_in,
                                d.late_reason, d.absence_reason, d.remarks,
                                d.verification_method, d.school_year, d.semester
                         FROM dtr_records d
+                        LEFT JOIN users u_d ON (d.username IS NOT NULL AND d.username != "" AND LOWER(TRIM(u_d.username)) = LOWER(TRIM(d.username)))
                         LEFT JOIN student_profiles sp ON (
                             (d.student_id IS NOT NULL AND d.student_id > 0 AND (sp.user_id = d.student_id OR sp.id = d.student_id))
+                            OR (u_d.id IS NOT NULL AND sp.user_id = u_d.id)
                             OR (d.lrn IS NOT NULL AND d.lrn != "" AND sp.lrn = d.lrn)
                             OR (d.student_name IS NOT NULL AND d.student_name != "" AND LOWER(TRIM(sp.full_name)) = LOWER(TRIM(d.student_name)))
                         )
@@ -266,16 +269,16 @@ try {
                     if ($semester)   { $q .= ' AND d.semester = ?'; $params[] = $semester; }
                     if ($section)    { $q .= ' AND COALESCE(NULLIF(d.section, ""), sp.section) = ?'; $params[] = $section; }
                     if ($companyName){ $q .= ' AND d.company_name LIKE ?'; $params[] = "%{$companyName}%"; }
-                    if ($isTeacherScope && $callerUser !== '') {
+                    if ($isTeacherScope && ($callerUser !== '' || $callerId > 0)) {
                         if ($adviserSection !== '') {
-                            $q .= ' AND (d.teacher_username = ? OR sp.teacher_username = ? OR sp.monitor_username = ? OR (? > 0 AND sp.teacher_id = ?) OR LOWER(TRIM(COALESCE(NULLIF(d.section, ""), sp.section))) = LOWER(TRIM(?)))';
-                            $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $adviserSection;
+                            $q .= ' AND (LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND sp.teacher_id = ?) OR LOWER(TRIM(COALESCE(NULLIF(d.section, ""), sp.section))) = LOWER(TRIM(?)))';
+                            $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $adviserSection;
                         } else {
-                            $q .= ' AND (d.teacher_username = ? OR sp.teacher_username = ? OR sp.monitor_username = ? OR (? > 0 AND sp.teacher_id = ?))';
-                            $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId;
+                            $q .= ' AND (LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND sp.teacher_id = ?))';
+                            $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId;
                         }
                     } elseif ($teacherUser) {
-                        $q .= ' AND d.teacher_username = ?'; $params[] = $teacherUser;
+                        $q .= ' AND LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?))'; $params[] = $teacherUser;
                     }
                     
                     $sessionUser2 = getCurrentUserSession();
@@ -283,11 +286,48 @@ try {
                         $q .= ' AND d.username = ?'; $params[] = $sessionUser2['username'];
                     }
                     if (!empty($_GET['username'])) { $q .= ' AND d.username = ?'; $params[] = trim($_GET['username']); }
-                    $q .= ' GROUP BY d.id ORDER BY d.shift_date DESC LIMIT 500';
+                    $q .= ' GROUP BY d.id ORDER BY d.shift_date DESC, d.created_at DESC LIMIT 500';
                     $stmt = $pdo->prepare($q);
                     $stmt->execute($params);
-                    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-                    jsonSuccess(['type' => 'attendance', 'count' => count($rows), 'data' => $rows]);
+                    $rawRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+                    // Exclude weekend auto-absent records and compute fallback rendered hours when stored value is 0
+                    $rows = [];
+                    $totalHoursSum = 0.0;
+                    foreach ($rawRows as $r) {
+                        $stLower = strtolower(trim((string)($r['status'] ?? '')));
+                        if ($stLower === 'absent' && empty($r['time_in']) && !empty($r['shift_date'])) {
+                            $dow = (int)date('N', strtotime($r['shift_date']));
+                            if ($dow >= 6) continue;
+                        }
+
+                        $hrs = (float)($r['hours_rendered'] ?? 0);
+                        if ($hrs <= 0 && !empty($r['total_duration'])) {
+                            if (preg_match('/(\d+)\s*h(?:\s*(\d+)\s*m)?/i', (string)$r['total_duration'], $m)) {
+                                $hPart = (int)$m[1];
+                                $mPart = isset($m[2]) ? (int)$m[2] : 0;
+                                $hrs = round($hPart + ($mPart / 60), 2);
+                            }
+                        }
+                        if ($hrs <= 0 && !empty($r['time_in']) && !empty($r['time_out']) && !empty($r['shift_date'])) {
+                            $stTs = strtotime("{$r['shift_date']} {$r['time_in']}");
+                            $etTs = strtotime("{$r['shift_date']} {$r['time_out']}");
+                            if ($stTs !== false && $etTs !== false && $etTs > $stTs) {
+                                $sec = $etTs - $stTs;
+                                $lStart = strtotime("{$r['shift_date']} 12:00:00");
+                                $lEnd = strtotime("{$r['shift_date']} 13:00:00");
+                                if ($stTs < $lStart && $etTs >= $lEnd) {
+                                    $sec = max(0, $sec - 3600);
+                                }
+                                $hrs = min(8.0, round($sec / 3600, 2));
+                            }
+                        }
+                        $r['hours_rendered'] = number_format($hrs, 2, '.', '');
+                        $r['hoursRendered'] = $hrs;
+                        $totalHoursSum += $hrs;
+                        $rows[] = $r;
+                    }
+                    jsonSuccess(['type' => 'attendance', 'count' => count($rows), 'totalHoursRendered' => round($totalHoursSum, 2), 'data' => $rows]);
                 }
 
                 

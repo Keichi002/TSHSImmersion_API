@@ -860,10 +860,15 @@ try {
             $lateHours = round($lateSeconds / 3600, 2);
 
             // Cap effective time-out at scheduled shift end time (no unauthorized overtime past shift end)
+            // unless the clock-in itself occurred at/after scheduled shift end (evening/make-up shift).
             $shiftEndTimestamp = strtotime("{$serverDate} {$shiftEndTime}");
-            $effectiveOutTimestamp = min($timeOutTimestamp, $shiftEndTimestamp);
-            if ($effectiveOutTimestamp < $timeInTimestamp) {
-                $effectiveOutTimestamp = $timeInTimestamp;
+            if ($timeInTimestamp >= $shiftEndTimestamp) {
+                $effectiveOutTimestamp = $timeOutTimestamp;
+            } else {
+                $effectiveOutTimestamp = min($timeOutTimestamp, $shiftEndTimestamp);
+                if ($effectiveOutTimestamp < $timeInTimestamp) {
+                    $effectiveOutTimestamp = $timeInTimestamp;
+                }
             }
 
             $elapsedSeconds = max(0, $effectiveOutTimestamp - $timeInTimestamp);
@@ -876,10 +881,14 @@ try {
             }
             $elapsedHours = round($elapsedSeconds / 3600, 2);
 
-            // Deduct late hours from standard 8-hour daily credit
-            // (e.g. if late 5 hours, credited hours is minus 5 hours = max 3.0 hours)
-            $maxCreditedHours = max(0.0, round($standardDailyHours - $lateHours, 2));
-            $hoursRendered = min($elapsedHours, $maxCreditedHours);
+            if ($timeInTimestamp >= $shiftEndTimestamp) {
+                $hoursRendered = min($elapsedHours, $standardDailyHours);
+            } else {
+                // Deduct late hours from standard 8-hour daily credit
+                // (e.g. if late 5 hours, credited hours is minus 5 hours = max 3.0 hours)
+                $maxCreditedHours = max(0.0, round($standardDailyHours - $lateHours, 2));
+                $hoursRendered = min($elapsedHours, $maxCreditedHours);
+            }
 
             $diffSeconds = max(60, round($hoursRendered * 3600));
             $durationText = calculateDurationText($diffSeconds);
