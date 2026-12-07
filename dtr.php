@@ -252,13 +252,26 @@ try {
         $conditions = [];
 
         if ($studentId > 0) {
-            $conditions[] = '(student_id = ? OR username = (SELECT username FROM users WHERE id = ?))';
+            $conditions[] = '(student_id = ? OR LOWER(TRIM(COALESCE(username, ""))) = (SELECT LOWER(TRIM(username)) FROM users WHERE id = ? LIMIT 1))';
             $params[] = $studentId;
             $params[] = $studentId;
         } elseif ($username !== '') {
-            $conditions[] = '(username = ? OR student_name = ? OR username IN (SELECT username FROM users WHERE email = ?))';
+            $stuLookup = lookupStudentDetails($pdo, $username, $username);
+            $resolvedStuId = (int)($stuLookup['student_id'] ?? 0);
+            $resolvedStuName = trim((string)($stuLookup['student_name'] ?? ''));
+            $conditions[] = '(
+                (? > 0 AND student_id = ?)
+                OR LOWER(TRIM(COALESCE(username, ""))) = LOWER(TRIM(?))
+                OR LOWER(TRIM(COALESCE(student_name, ""))) = LOWER(TRIM(?))
+                OR (? != "" AND LOWER(TRIM(COALESCE(student_name, ""))) = LOWER(TRIM(?)))
+                OR LOWER(TRIM(COALESCE(username, ""))) IN (SELECT LOWER(TRIM(username)) FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)))
+            )';
+            $params[] = $resolvedStuId;
+            $params[] = $resolvedStuId;
             $params[] = $username;
             $params[] = $username;
+            $params[] = $resolvedStuName;
+            $params[] = $resolvedStuName;
             $params[] = $username;
         }
 
@@ -749,20 +762,21 @@ try {
         if ($isTimeOut) {
             $stmt = $pdo->prepare('
                 SELECT * FROM dtr_records 
-                WHERE (username = ? OR student_name = ?) AND shift_date = ? AND time_out IS NULL 
+                WHERE ((? > 0 AND student_id = ?) OR LOWER(TRIM(COALESCE(username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(student_name, ""))) = LOWER(TRIM(?)))
+                  AND shift_date = ? AND time_out IS NULL 
                 ORDER BY created_at DESC LIMIT 1
             ');
-            $stmt->execute([$username, $studentName, $serverDate]);
+            $stmt->execute([(int)$studentId, (int)$studentId, $username, $studentName, $serverDate]);
             $record = $stmt->fetch(PDO::FETCH_ASSOC);
 
             if (!$record) {
-                
                 $fallbackStmt = $pdo->prepare('
                     SELECT * FROM dtr_records 
-                    WHERE (username = ? OR student_name = ?) AND time_out IS NULL 
+                    WHERE ((? > 0 AND student_id = ?) OR LOWER(TRIM(COALESCE(username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(student_name, ""))) = LOWER(TRIM(?)))
+                      AND time_out IS NULL 
                     ORDER BY created_at DESC LIMIT 1
                 ');
-                $fallbackStmt->execute([$username, $studentName]);
+                $fallbackStmt->execute([(int)$studentId, (int)$studentId, $username, $studentName]);
                 $record = $fallbackStmt->fetch(PDO::FETCH_ASSOC);
             }
 
