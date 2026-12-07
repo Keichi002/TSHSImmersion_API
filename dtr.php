@@ -128,7 +128,9 @@ try {
     function lookupStudentDetails(PDO $pdo, string $username, string $studentName): array {
         $stmt = $pdo->prepare("
             SELECT sp.id, sp.user_id, sp.full_name, sp.lrn, sp.track, sp.section, sp.company_assignment, sp.placement_status, sp.email,
-                   sp.teacher_id, sp.teacher_username, sp.teacher_name, sp.supervisor_id, sp.supervisor_username
+                   sp.teacher_id, sp.teacher_username, sp.teacher_name, sp.supervisor_id, sp.supervisor_username,
+                   u.company_assignment AS user_company_assignment,
+                   (SELECT sa.partner_name FROM student_assignments sa WHERE sa.student_id = sp.id AND sa.partner_name IS NOT NULL AND TRIM(sa.partner_name) != '' ORDER BY sa.id DESC LIMIT 1) AS sa_partner_name
             FROM student_profiles sp 
             LEFT JOIN users u ON u.id = sp.user_id
             WHERE (sp.user_id IS NOT NULL AND LOWER(TRIM(COALESCE(u.username, ''))) = LOWER(TRIM(?)))
@@ -141,7 +143,8 @@ try {
         $stmt->execute([$username, $username, $username, $studentName, $studentName, $username, $username, $username]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row) {
-            $company = (!empty($row['company_assignment']) && trim($row['company_assignment']) !== '') ? trim($row['company_assignment']) : null;
+            $rawCompany = trim((string)($row['company_assignment'] ?: ($row['sa_partner_name'] ?: ($row['user_company_assignment'] ?? ''))));
+            $company = ($rawCompany !== '' && !in_array(strtolower($rawCompany), ['not assigned', 'unassigned', 'none', 'null'], true)) ? $rawCompany : null;
             $tId = !empty($row['teacher_id']) ? (int)$row['teacher_id'] : null;
             $tUser = !empty($row['teacher_username']) ? trim((string)$row['teacher_username']) : null;
             $tName = !empty($row['teacher_name']) ? trim((string)$row['teacher_name']) : null;
@@ -171,7 +174,7 @@ try {
                 'lrn' => $row['lrn'] ?? null,
                 'section' => $row['section'] ?? null,
                 'company_name' => $company,
-                'placement_status' => $row['placement_status'] ?? ($company ? 'assigned' : 'unassigned'),
+                'placement_status' => $company ? 'assigned' : ($row['placement_status'] ?? 'unassigned'),
                 'teacher_id' => $tId,
                 'teacher_username' => $tUser,
                 'teacher_name' => $tName
@@ -609,7 +612,8 @@ try {
         $sessionUser = $_SESSION['user'] ?? null;
         $actorRole = $sessionUser['role'] ?? 'student';
         if ($actorRole === 'student') {
-            if (empty($studentInfo['company_name']) || strtolower($studentInfo['placement_status'] ?? '') === 'unassigned') {
+            $resolvedCompLower = strtolower(trim((string)($studentInfo['company_name'] ?? '')));
+            if ($resolvedCompLower === '' || in_array($resolvedCompLower, ['not assigned', 'unassigned', 'none', 'null'], true)) {
                 logAudit($pdo, $username, $studentId, 'BLOCKED_UNDEPLOYED_TIME_IN', 'attendance', null, 'failed', "Undeployed student {$username} attempted attendance recording");
                 jsonError('Deployment Required: You must be deployed to an accredited partner company before logging attendance. Please contact your Work Immersion Teacher.', 403, [
                     'deploymentRequired' => true,
