@@ -347,6 +347,20 @@ try {
         }
 
         if ($supervisorId > 0 || $supervisorUsername !== '') {
+            $supCompany = $company;
+            if ($supCompany === '') {
+                try {
+                    if ($supervisorId > 0) {
+                        $scStmt = $pdo->prepare('SELECT company_assignment FROM users WHERE id = ? LIMIT 1');
+                        $scStmt->execute([$supervisorId]);
+                    } else {
+                        $scStmt = $pdo->prepare('SELECT company_assignment FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+                        $scStmt->execute([$supervisorUsername]);
+                    }
+                    $supCompany = trim((string)($scStmt->fetchColumn() ?: ''));
+                } catch (Throwable $e) {}
+            }
+
             $supWhere = [];
             $supParams = [];
             if ($supervisorId > 0) {
@@ -355,9 +369,13 @@ try {
                 $supParams[] = $supervisorId;
             }
             if ($supervisorUsername !== '') {
-                $supWhere[] = '(sp.supervisor_username = ? OR sp.id IN (SELECT student_id FROM student_assignments WHERE supervisor_username = ?))';
+                $supWhere[] = '(LOWER(TRIM(COALESCE(sp.supervisor_username, ""))) = LOWER(TRIM(?)) OR sp.id IN (SELECT student_id FROM student_assignments WHERE LOWER(TRIM(COALESCE(supervisor_username, ""))) = LOWER(TRIM(?))))';
                 $supParams[] = $supervisorUsername;
                 $supParams[] = $supervisorUsername;
+            }
+            if ($supCompany !== '') {
+                $supWhere[] = 'LOWER(TRIM(COALESCE(sp.company_assignment, ""))) = LOWER(TRIM(?))';
+                $supParams[] = $supCompany;
             }
             $stmt = $pdo->prepare($enrichedSelect . '
                 WHERE (' . implode(' OR ', $supWhere) . ')
