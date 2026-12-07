@@ -127,6 +127,9 @@ try {
                 'finalGrade' => (float)($r['final_grade'] ?? 0),
                 'status' => $r['status'] ?? 'completed',
                 'remarks' => $r['remarks'] ?? '',
+                'schoolYear' => $r['school_year'] ?? null,
+                'school_year' => $r['school_year'] ?? null,
+                'semester' => $r['semester'] ?? null,
                 'updatedAt' => $r['updated_at'] ?? date('Y-m-d H:i:s')
             ];
         }, $rows);
