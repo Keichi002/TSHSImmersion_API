@@ -311,6 +311,12 @@ try {
                 )
                 OR dtr_records.username IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)))
                 OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?))))))
+                OR LOWER(TRIM(COALESCE(dtr_records.student_name, ""))) IN (
+                    SELECT LOWER(TRIM(COALESCE(full_name, ""))) FROM student_profiles
+                    WHERE (teacher_id = ? AND ? > 0)
+                       OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
+                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(TRIM(COALESCE(track, ""))) = LOWER(TRIM(?))))
+                )
             )';
             array_push(
                 $params,
@@ -318,7 +324,8 @@ try {
                 $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack,
                 $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack,
                 $teacherId, $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack
             );
         }
 
@@ -719,14 +726,16 @@ try {
                 $stmt = $pdo->prepare('
                     INSERT INTO dtr_records (
                         student_id, student_name, username, lrn, section, company_name,
+                        teacher_id, teacher_username,
                         shift_date, time_in, time_out, am_time_in, am_time_out, pm_time_in, pm_time_out,
                         hours_rendered, status, verification_method
                     ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "manual"
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "manual"
                     )
                 ');
                 $stmt->execute([
                     $studentId, $studentName, $username, $lrn, $section, $companyName,
+                    $teacherId, $teacherUsername,
                     $shiftDate, $timeIn, $timeOut, $amIn, $amOut, $pmIn, $pmOut, $hours, $status
                 ]);
                 jsonSuccess(['id' => (int)$pdo->lastInsertId(), 'hoursRendered' => $hours, 'status' => $status, 'message' => 'DTR entry recorded.']);
