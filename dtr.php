@@ -75,40 +75,68 @@ try {
 
     $method = $_SERVER['REQUEST_METHOD'];
     try {
+        $phpToday = date('Y-m-d');
+        $phpTime = date('H:i:s');
+        $phpDayNum = (int)date('N', strtotime($phpToday)); // 1 (Mon) .. 7 (Sun)
+        $phpDayShort = date('D', strtotime($phpToday));
+
+        // Purge any auto-marked Absent records accidentally created on weekends (Saturday/Sunday)
         $pdo->exec("
+            DELETE FROM dtr_records
+            WHERE LOWER(COALESCE(status, '')) = 'absent'
+              AND time_in IS NULL
+              AND DAYOFWEEK(shift_date) IN (1, 7)
+        ");
+
+        $pdo->prepare("
             UPDATE dtr_records 
             SET time_out = '17:00:00', total_duration = '8h 0m', hours_rendered = 8.00, remarks = CONCAT(COALESCE(remarks, ''), ' | Auto-closed at shift end')
-            WHERE shift_date < CURDATE() AND time_out IS NULL AND time_in IS NOT NULL AND LOWER(COALESCE(status, '')) != 'absent' AND time_in != '00:00:00'
-        ");
-        $pdo->exec("
-            UPDATE dtr_records 
-            SET time_out = '17:00:00', total_duration = '8h 0m', hours_rendered = 8.00, remarks = CONCAT(COALESCE(remarks, ''), ' | Auto-timed out (Forgot to Time Out - 30m grace exceeded)')
-            WHERE shift_date = CURDATE() AND time_out IS NULL AND time_in IS NOT NULL AND CURTIME() >= '17:30:00' AND LOWER(COALESCE(status, '')) != 'absent' AND time_in != '00:00:00'
-        ");
-        $pdo->exec("
-            INSERT INTO dtr_records (
-                student_id, student_name, username, lrn, section, company_name,
-                teacher_id, teacher_username, shift_date, time_in, time_out,
-                total_duration, hours_rendered, status, remarks
-            )
-            SELECT 
-                sp.id, sp.full_name, u.username, sp.lrn, sp.section, sp.company_assignment,
-                sp.teacher_id, sp.teacher_username, CURDATE(), NULL, NULL,
-                '0h 0m', 0.00, 'Absent', 'Automatically marked Absent (Did not time in for scheduled shift before 5:00 PM)'
-            FROM student_profiles sp
-            JOIN users u ON u.id = sp.user_id
-            WHERE sp.status = 'active'
-              AND sp.company_assignment IS NOT NULL 
-              AND TRIM(sp.company_assignment) != '' 
-              AND LOWER(sp.company_assignment) NOT IN ('not assigned', 'unassigned')
-              AND WEEKDAY(CURDATE()) < 5
-              AND CURTIME() >= '17:00:00'
-              AND NOT EXISTS (
-                  SELECT 1 FROM dtr_records d 
-                  WHERE (d.student_id = sp.id OR d.username = u.username) 
-                    AND d.shift_date = CURDATE()
-              )
-        ");
+            WHERE shift_date < ? AND time_out IS NULL AND time_in IS NOT NULL AND LOWER(COALESCE(status, '')) != 'absent' AND time_in != '00:00:00'
+        ")->execute([$phpToday]);
+
+        if ($phpTime >= '17:30:00') {
+            $pdo->prepare("
+                UPDATE dtr_records 
+                SET time_out = '17:00:00', total_duration = '8h 0m', hours_rendered = 8.00, remarks = CONCAT(COALESCE(remarks, ''), ' | Auto-timed out (Forgot to Time Out - 30m grace exceeded)')
+                WHERE shift_date = ? AND time_out IS NULL AND time_in IS NOT NULL AND LOWER(COALESCE(status, '')) != 'absent' AND time_in != '00:00:00'
+            ")->execute([$phpToday]);
+        }
+
+        // Only auto-mark Absent on scheduled weekdays (Mon-Fri) after 5:00 PM PH time
+        $isWeekday = ($phpDayNum >= 1 && $phpDayNum <= 5);
+        try {
+            $wdRaw = $pdo->query("SELECT workdays FROM system_settings ORDER BY id ASC LIMIT 1")->fetchColumn();
+            if ($wdRaw) {
+                $wdList = array_map('trim', explode(',', $wdRaw));
+                $isWeekday = $isWeekday && in_array($phpDayShort, $wdList, true);
+            }
+        } catch (Throwable $e) {}
+
+        if ($isWeekday && $phpTime >= '17:00:00') {
+            $pdo->prepare("
+                INSERT INTO dtr_records (
+                    student_id, student_name, username, lrn, section, company_name,
+                    teacher_id, teacher_username, shift_date, time_in, time_out,
+                    total_duration, hours_rendered, status, remarks
+                )
+                SELECT 
+                    sp.id, sp.full_name, u.username, sp.lrn, sp.section, sp.company_assignment,
+                    sp.teacher_id, sp.teacher_username, ?, NULL, NULL,
+                    '0h 0m', 0.00, 'Absent', 'Automatically marked Absent (Did not time in for scheduled shift before 5:00 PM)'
+                FROM student_profiles sp
+                JOIN users u ON u.id = sp.user_id
+                WHERE sp.status = 'active'
+                  AND sp.company_assignment IS NOT NULL 
+                  AND TRIM(sp.company_assignment) != '' 
+                  AND LOWER(sp.company_assignment) NOT IN ('not assigned', 'unassigned')
+                  AND (u.created_at IS NULL OR u.created_at <= ?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dtr_records d 
+                      WHERE (d.student_id = sp.id OR d.username = u.username) 
+                        AND d.shift_date = ?
+                  )
+            ")->execute([$phpToday, "{$phpToday} 17:00:00", $phpToday]);
+        }
     } catch (Throwable $e) {}
   
 
@@ -424,6 +452,18 @@ try {
         $stmt = $pdo->prepare($query);
         $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        // Exclude any weekend (Saturday/Sunday) Absent records without an actual time_in
+        $rows = array_values(array_filter($rows, function ($r) {
+            $st = strtolower(trim((string)($r['status'] ?? '')));
+            if ($st === 'absent' && empty($r['time_in']) && !empty($r['shift_date'])) {
+                $dow = (int)date('N', strtotime($r['shift_date']));
+                if ($dow >= 6) {
+                    return false;
+                }
+            }
+            return true;
+        }));
 
         $totalHours = 0.0;
         $activeShifts = 0;
