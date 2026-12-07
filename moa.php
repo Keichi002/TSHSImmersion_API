@@ -393,16 +393,29 @@ try {
         $availableCompanies = $isScopedMonitorRole ? $assignedCompanies : $allPartners;
 
         // Attach active supervisors per partner so UI can preview recipients
-        $supRows = $pdo->query("SELECT id, username, full_name, company_assignment FROM users WHERE role = 'supervisor' AND status = 'active'")->fetchAll(PDO::FETCH_ASSOC);
+        $supRows = $pdo->query("SELECT id, username, full_name, company_assignment FROM users WHERE LOWER(TRIM(role)) = 'supervisor' AND LOWER(TRIM(COALESCE(status, 'active'))) = 'active'")->fetchAll(PDO::FETCH_ASSOC);
         $supByCompany = [];
         foreach ($supRows as $sr) {
-            $cKey = strtolower(trim((string) ($sr['company_assignment'] ?? '')));
-            if ($cKey !== '') {
-                $supByCompany[$cKey][] = [
-                    'id'       => (int) $sr['id'],
-                    'username' => $sr['username'],
-                    'fullName' => $sr['full_name'],
-                ];
+            $rawComp = trim((string) ($sr['company_assignment'] ?? ''));
+            $compNames = [];
+            if ($rawComp !== '' && str_starts_with($rawComp, '[')) {
+                $decoded = json_decode($rawComp, true);
+                if (is_array($decoded)) {
+                    $compNames = array_filter(array_map(fn($v) => trim((string)$v), $decoded));
+                }
+            }
+            if (empty($compNames) && $rawComp !== '') {
+                $compNames = [$rawComp];
+            }
+            foreach ($compNames as $cn) {
+                $cKey = strtolower(trim($cn));
+                if ($cKey !== '') {
+                    $supByCompany[$cKey][] = [
+                        'id'       => (int) $sr['id'],
+                        'username' => $sr['username'],
+                        'fullName' => $sr['full_name'],
+                    ];
+                }
             }
         }
         foreach ($availableCompanies as &$comp) {
@@ -410,6 +423,15 @@ try {
             $comp['supervisors'] = $supByCompany[$cKey] ?? [];
         }
         unset($comp);
+        if ($isScopedMonitorRole) {
+            $assignedCompanies = $availableCompanies;
+        } else {
+            foreach ($assignedCompanies as &$acomp) {
+                $cKey = strtolower(trim((string) ($acomp['companyName'] ?? '')));
+                $acomp['supervisors'] = $supByCompany[$cKey] ?? [];
+            }
+            unset($acomp);
+        }
 
         $submissions = [];
         $sentPartnerIds = [];
