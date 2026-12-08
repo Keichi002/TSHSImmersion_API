@@ -82,18 +82,33 @@ if ($method === 'POST') {
 
     // ── Resolve or create submission ──────────────────────────────────────────
     if ($submissionId) {
-        // Verify ownership
-        $stmt = $pdo->prepare("SELECT id FROM activity_submissions WHERE id = ? AND student_id = ? AND activity_id = ?");
+        // Verify ownership and ensure submission is editable
+        $stmt = $pdo->prepare("SELECT id, status FROM activity_submissions WHERE id = ? AND student_id = ? AND activity_id = ?");
         $stmt->execute([$submissionId, $studentProfileId, $activityId]);
-        if (!$stmt->fetch()) jsonError('Submission not found or access denied', 404);
+        $subRow = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$subRow) jsonError('Submission not found or access denied', 404);
+        $subStatus = strtolower(trim((string)($subRow['status'] ?? '')));
+        if ($subStatus === 'approved') {
+            jsonError('This activity has already been approved and attachments cannot be modified.', 400);
+        }
+        if (in_array($subStatus, ['submitted', 'reviewed'], true)) {
+            jsonError('This activity is already submitted. Unsubmit it first before uploading photos.', 400);
+        }
     } else {
         // Find or create a draft submission
-        $stmt = $pdo->prepare("SELECT id FROM activity_submissions WHERE activity_id = ? AND student_id = ?");
+        $stmt = $pdo->prepare("SELECT id, status FROM activity_submissions WHERE activity_id = ? AND student_id = ?");
         $stmt->execute([$activityId, $studentProfileId]);
-        $existingSub = $stmt->fetchColumn();
+        $existingSubRow = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        if ($existingSub) {
-            $submissionId = (int)$existingSub;
+        if ($existingSubRow) {
+            $subStatus = strtolower(trim((string)($existingSubRow['status'] ?? '')));
+            if ($subStatus === 'approved') {
+                jsonError('This activity has already been approved and attachments cannot be modified.', 400);
+            }
+            if (in_array($subStatus, ['submitted', 'reviewed'], true)) {
+                jsonError('This activity is already submitted. Unsubmit it first before uploading photos.', 400);
+            }
+            $submissionId = (int)$existingSubRow['id'];
         } else {
             $stmt = $pdo->prepare("
                 INSERT INTO activity_submissions (activity_id, student_id, student_username, status)
@@ -158,9 +173,9 @@ if ($method === 'POST') {
     $id = isset($_GET['id']) ? (int)$_GET['id'] : 0;
     if (!$id) jsonError('id is required', 400);
 
-    // Ownership check through submission
+    // Ownership & editability check through submission
     $stmt = $pdo->prepare("
-        SELECT a.id, a.file_path
+        SELECT a.id, a.file_path, s.status
         FROM activity_attachments a
         JOIN activity_submissions s ON s.id = a.submission_id
         WHERE a.id = ? AND s.student_id = ?
@@ -168,6 +183,14 @@ if ($method === 'POST') {
     $stmt->execute([$id, $studentProfileId]);
     $attachment = $stmt->fetch();
     if (!$attachment) jsonError('Attachment not found or access denied', 404);
+
+    $subStatus = strtolower(trim((string)($attachment['status'] ?? '')));
+    if ($subStatus === 'approved') {
+        jsonError('This activity has already been approved and attachments cannot be removed.', 400);
+    }
+    if (in_array($subStatus, ['submitted', 'reviewed'], true)) {
+        jsonError('This activity is already submitted. Unsubmit it first before removing photos.', 400);
+    }
 
     // Delete physical file
     $fullPath = resolveStoredUploadPath((string)($attachment['file_path'] ?? '')) ?: (__DIR__ . '/' . ltrim((string)$attachment['file_path'], '/'));

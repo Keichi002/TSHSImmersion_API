@@ -890,8 +890,8 @@ try {
             ]);
         }
 
-        // Handle student saving or submitting DepEd portfolio activities
-        if ($action === 'save_activity_draft' || $action === 'submit_activity') {
+        // Handle student saving, submitting, or unsubmitting DepEd portfolio activities
+        if ($action === 'save_activity_draft' || $action === 'submit_activity' || $action === 'unsubmit_activity') {
             $actNum = (int)($input['activityNumber'] ?? ($input['activity_number'] ?? 0));
             $content = trim($input['content'] ?? '');
             if ($actNum < 1 || $actNum > 24) {
@@ -935,6 +935,49 @@ try {
                 $stuUsername = !empty($targetUsername) ? $targetUsername : 'student';
             }
 
+            $curActStmt = $pdo->prepare("SELECT id, status, content FROM portfolio_activities WHERE activity_number = ? AND student_id = ? LIMIT 1");
+            $curActStmt->execute([$actNum, $stuId]);
+            $curActRow = $curActStmt->fetch(PDO::FETCH_ASSOC);
+            $curActStatus = strtolower(trim((string)($curActRow['status'] ?? '')));
+
+            if ($action === 'unsubmit_activity') {
+                if (!$curActRow) {
+                    jsonError('No submitted activity found to unsubmit.', 404);
+                }
+                if ($curActStatus === 'approved') {
+                    jsonError('This activity has already been approved and cannot be unsubmitted.', 400);
+                }
+                if (!in_array($curActStatus, ['submitted', 'reviewed'], true)) {
+                    jsonError('Only submitted activities can be unsubmitted.', 400);
+                }
+
+                $pdo->prepare("UPDATE portfolio_activities SET status = 'draft', submitted_at = NULL, updated_at = NOW() WHERE id = ?")
+                    ->execute([(int)$curActRow['id']]);
+
+                if ($actNum >= 11 && $actNum <= 20) {
+                    $dayNum = $actNum - 10;
+                    try {
+                        $pdo->prepare("UPDATE accomplishment_journals SET status = 'draft', updated_at = NOW() WHERE (username = ? OR student_name = ?) AND day_number = ? AND status != 'approved'")
+                            ->execute([$stuUsername, $stuName, $dayNum]);
+                    } catch (Throwable $je) {}
+                }
+
+                jsonSuccess([
+                    'success' => true,
+                    'message' => "Activity #{$actNum} unsubmitted. You can now edit and submit again.",
+                    'activityNumber' => $actNum,
+                    'status' => 'draft',
+                    'content' => (string)($curActRow['content'] ?? '')
+                ]);
+            }
+
+            if ($curActStatus === 'approved') {
+                jsonError('This activity has already been approved and cannot be modified.', 400);
+            }
+            if (in_array($curActStatus, ['submitted', 'reviewed'], true)) {
+                jsonError('This activity is already submitted. Unsubmit it first before making changes.', 400);
+            }
+
             $newStatus = ($action === 'submit_activity') ? 'submitted' : 'draft';
             $actTitle = DEPED_ACTIVITIES[$actNum] ?? "Activity {$actNum}";
 
@@ -944,7 +987,7 @@ try {
                     content, status, submitted_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, 
-                    ?, ?, NOW(), NOW()
+                    ?, ?, IF(? = 'submitted', NOW(), NULL), NOW()
                 )
                 ON DUPLICATE KEY UPDATE 
                     student_name = VALUES(student_name),
@@ -956,7 +999,7 @@ try {
             ");
             $insStmt->execute([
                 $actNum, $actTitle, $stuId, $stuName, $stuUsername,
-                $content, $newStatus
+                $content, $newStatus, $newStatus
             ]);
 
             // Sync DepEd Accomplishment activities (11 to 20 = Days 1 to 10) to accomplishment_journals
@@ -967,16 +1010,16 @@ try {
                     $chkJ->execute([$stuUsername, $stuName, $dayNum]);
                     $existingJ = $chkJ->fetch(PDO::FETCH_ASSOC);
                     if ($existingJ) {
-                        $updJ = $pdo->prepare("UPDATE accomplishment_journals SET tasks_completed = ?, status = 'submitted', updated_at = NOW() WHERE id = ?");
-                        $updJ->execute([$content, $existingJ['id']]);
+                        $updJ = $pdo->prepare("UPDATE accomplishment_journals SET tasks_completed = ?, status = ?, updated_at = NOW() WHERE id = ?");
+                        $updJ->execute([$content, $newStatus, $existingJ['id']]);
                     } else {
                         $jDate = date('Y-m-d');
                         $insJ = $pdo->prepare("
                             INSERT INTO accomplishment_journals 
                             (student_name, username, company_name, journal_date, day_number, time_in, time_out, hours_rendered, tasks_completed, status, created_at, updated_at)
-                            VALUES (?, ?, 'Host Company', ?, ?, '08:00:00', '17:00:00', 8.0, ?, 'submitted', NOW(), NOW())
+                            VALUES (?, ?, 'Host Company', ?, ?, '08:00:00', '17:00:00', 8.0, ?, ?, NOW(), NOW())
                         ");
-                        $insJ->execute([$stuName, $stuUsername, $jDate, $dayNum, $content]);
+                        $insJ->execute([$stuName, $stuUsername, $jDate, $dayNum, $content, $newStatus]);
                     }
                 } catch (Throwable $je) {}
             }

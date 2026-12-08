@@ -370,7 +370,39 @@ try {
         $rawMedia = $input['media_urls'] ?? ($input['mediaUrls'] ?? []);
         $mediaUrls = is_array($rawMedia) ? json_encode($rawMedia) : (string)$rawMedia;
 
-        $submitStatus = strtolower(trim($input['status'] ?? 'submitted'));
+        $submitStatus = strtolower(trim($input['status'] ?? ($action === 'unsubmit' ? 'unsubmit' : 'submitted')));
+        $curActStmt = $pdo->prepare("SELECT id, status FROM portfolio_activities WHERE activity_number = ? AND student_id = ? LIMIT 1");
+        $curActStmt->execute([$activityNumber, $studentId]);
+        $curActRow = $curActStmt->fetch(PDO::FETCH_ASSOC);
+        $curActStatus = strtolower(trim((string)($curActRow['status'] ?? '')));
+
+        if ($action === 'unsubmit' || $action === 'unsubmit_activity' || $submitStatus === 'unsubmit') {
+            if (!$curActRow) {
+                jsonError('No activity submission found to unsubmit.', 404);
+            }
+            if ($curActStatus === 'approved') {
+                jsonError('This activity has already been approved and cannot be unsubmitted.', 400);
+            }
+            if (!in_array($curActStatus, ['submitted', 'reviewed'], true)) {
+                jsonError('Only submitted activities can be unsubmitted.', 400);
+            }
+            $pdo->prepare("UPDATE portfolio_activities SET status = 'draft', submitted_at = NULL WHERE id = ?")
+                ->execute([(int)$curActRow['id']]);
+            jsonSuccess([
+                'success' => true,
+                'message' => "Activity {$activityNumber} unsubmitted. You can now edit and submit again.",
+                'activityNumber' => $activityNumber,
+                'status' => 'draft'
+            ]);
+        }
+
+        if ($curActStatus === 'approved') {
+            jsonError('This activity has already been approved and cannot be modified.', 400);
+        }
+        if (in_array($curActStatus, ['submitted', 'reviewed'], true)) {
+            jsonError('This activity is already submitted. Unsubmit it first before making changes.', 400);
+        }
+
         if ($submitStatus !== 'draft' && $submitStatus !== 'submitted') {
             $submitStatus = 'submitted';
         }
@@ -381,18 +413,18 @@ try {
                 content, media_urls, status, submitted_at
             ) VALUES (
                 ?, ?, ?, ?, ?,
-                ?, ?, ?, NOW()
+                ?, ?, ?, CASE WHEN ? = 'submitted' THEN NOW() ELSE NULL END
             )
             ON DUPLICATE KEY UPDATE
                 activity_title = VALUES(activity_title),
                 content = VALUES(content),
                 media_urls = VALUES(media_urls),
                 status = VALUES(status),
-                submitted_at = IF(VALUES(status) = 'submitted', NOW(), submitted_at)
+                submitted_at = CASE WHEN VALUES(status) = 'submitted' THEN NOW() ELSE submitted_at END
         ");
         $upsert->execute([
             $activityNumber, $activityTitle, $studentId, $studentName, $studentUsername,
-            $content, $mediaUrls, $submitStatus
+            $content, $mediaUrls, $submitStatus, $submitStatus
         ]);
 
         logAudit(

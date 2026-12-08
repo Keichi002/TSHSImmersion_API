@@ -57,6 +57,8 @@ try {
         if ($method === 'POST' && $isStudentPost) {
             $actId = (int)($input['activity_id'] ?? ($input['activityId'] ?? 0));
             $ansText = $input['answer_text'] ?? ($input['answerText'] ?? '');
+            $subAction = strtolower(trim((string)($input['action'] ?? '')));
+            $isUnsubmit = ($subAction === 'unsubmit') || !empty($input['unsubmit']);
             $isDraft = !empty($input['draft']);
             $newStatus = $isDraft ? 'draft' : 'submitted';
 
@@ -64,17 +66,53 @@ try {
                 jsonError('Activity ID is required.', 400);
             }
 
+            $curStmt = $pdo->prepare('SELECT id, status FROM activity_submissions WHERE activity_id = ? AND (student_id = ? OR student_username = ?) LIMIT 1');
+            $curStmt->execute([$actId, $stuId, $stuUsername]);
+            $curRow = $curStmt->fetch(PDO::FETCH_ASSOC);
+            $curStatus = strtolower(trim((string)($curRow['status'] ?? '')));
+
+            if ($isUnsubmit) {
+                if (!$curRow) {
+                    jsonError('No activity submission found to unsubmit.', 404);
+                }
+                if ($curStatus === 'approved') {
+                    jsonError('This activity has already been approved and cannot be unsubmitted.', 400);
+                }
+                if (!in_array($curStatus, ['submitted', 'reviewed'], true)) {
+                    jsonError('Only submitted activities can be unsubmitted.', 400);
+                }
+
+                $unSubStmt = $pdo->prepare("UPDATE activity_submissions SET status = 'draft', submitted_at = NULL, updated_at = NOW() WHERE id = ?");
+                $unSubStmt->execute([(int)$curRow['id']]);
+
+                logAudit($pdo, $stuUsername, $sessionUser['id'] ?? null, "unsubmitted Activity #{$actId}", 'activity_submission', $actId);
+
+                jsonSuccess([
+                    'success' => true,
+                    'message' => 'Activity unsubmitted. You can now edit and submit again.',
+                    'status' => 'draft',
+                    'activityId' => $actId
+                ]);
+            }
+
+            if ($curStatus === 'approved') {
+                jsonError('This activity has already been approved and cannot be modified.', 400);
+            }
+            if (in_array($curStatus, ['submitted', 'reviewed'], true)) {
+                jsonError('This activity is already submitted. Unsubmit it first before making changes.', 400);
+            }
+
             // Upsert student activity submission
             $insStmt = $pdo->prepare("
                 INSERT INTO activity_submissions (
                     activity_id, student_id, student_username, answer_text, status, submitted_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, IF(? = 'submitted', NOW(), NULL), NOW()
+                    ?, ?, ?, ?, ?, CASE WHEN ? = 'submitted' THEN NOW() ELSE NULL END, NOW()
                 )
                 ON DUPLICATE KEY UPDATE 
                     answer_text = VALUES(answer_text),
                     status = VALUES(status),
-                    submitted_at = IF(VALUES(status) = 'submitted', NOW(), submitted_at),
+                    submitted_at = CASE WHEN VALUES(status) = 'submitted' THEN NOW() ELSE submitted_at END,
                     updated_at = NOW()
             ");
             $insStmt->execute([$actId, $stuId, $stuUsername, $ansText, $newStatus, $newStatus]);
