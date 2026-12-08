@@ -230,6 +230,20 @@ try {
         }
 
         if (!$spRow && $effectiveRole === 'student' && ($effectiveUserId > 0 || $effectiveUsername !== '')) {
+            $liveStudentCheck = lookupUserByUsernameOrId($pdo, $effectiveUsername, (int)$effectiveUserId);
+            if (
+                !$liveStudentCheck
+                || strtolower(trim((string)($liveStudentCheck['role'] ?? ''))) !== 'student'
+                || strtolower(trim((string)($liveStudentCheck['status'] ?? 'active'))) !== 'active'
+            ) {
+                jsonError('Your student account is no longer active or has been deleted.', 403, [
+                    'code' => 'ACCOUNT_DELETED',
+                    'forceLogout' => true,
+                    'accountStatus' => $liveStudentCheck ? ($liveStudentCheck['status'] ?? 'inactive') : 'deleted'
+                ]);
+            }
+            $effectiveUserId = (int)$liveStudentCheck['id'];
+            $effectiveUsername = $liveStudentCheck['username'];
             $fullName = $sessionFullName !== '' ? $sessionFullName : $effectiveUsername;
             $email = $effectiveEmail !== '' ? $effectiveEmail : "{$effectiveUsername}@tshs.edu.ph";
             $lrn = $sessionUser['lrn'] ?? ($hintLrn !== '' ? $hintLrn : ('123' . str_pad((string)$effectiveUserId, 9, '0', STR_PAD_LEFT)));

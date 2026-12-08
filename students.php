@@ -37,33 +37,62 @@ try {
     if ($method === 'GET') {
         
         if (isset($_GET['me']) && $_GET['me'] == '1') {
-            $sessionUser = getCurrentUserSession();
-            if (!$sessionUser) {
-                $actor = actorFromRequest(getJsonInput());
-                if (!empty($actor['username']) && $actor['username'] !== 'guest') {
-                    $sessionUser = $actor;
-                }
+            $actor = actorFromRequest(getJsonInput());
+            $sessionUser = null;
+            if (!empty($actor['username']) && $actor['username'] !== 'guest') {
+                $sessionUser = $actor;
+            } else {
+                $sessionUser = getCurrentUserSession();
             }
             if (!$sessionUser) {
                 $qUser = trim($_GET['username'] ?? '');
                 $qId = (int)($_GET['userId'] ?? ($_GET['user_id'] ?? 0));
                 if ($qUser !== '' || $qId > 0) {
-                    $stmtU = $pdo->prepare('SELECT id, username, email, full_name, role, company_assignment, section_assignment, photo FROM users WHERE id = ? OR username = ? LIMIT 1');
+                    $stmtU = $pdo->prepare('SELECT id, username, email, full_name, role, status, company_assignment, section_assignment, photo FROM users WHERE id = ? OR username = ? LIMIT 1');
                     $stmtU->execute([$qId, $qUser]);
                     $sessionUser = $stmtU->fetch(PDO::FETCH_ASSOC);
                 }
             }
             if (!$sessionUser) {
-                jsonError('Not authenticated.', 401);
+                jsonError('Your account has been deleted or removed. You have been logged out.', 403, [
+                    'code' => 'ACCOUNT_DELETED',
+                    'forceLogout' => true,
+                    'accountStatus' => 'deleted'
+                ]);
             }
             $role = strtolower($sessionUser['role'] ?? '');
             if ($role !== 'student') {
                 jsonError('Only student accounts can use this endpoint.', 403);
             }
             $authUsername = $sessionUser['username'] ?? '';
-            $authUserId = (int)($sessionUser['id'] ?? 0);
-            $authEmail = $sessionUser['email'] ?? '';
-            $authFullName = $sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? '');
+            $authUserId = (int)($sessionUser['id'] ?? ($sessionUser['userId'] ?? 0));
+            $liveDbStudent = lookupUserByUsernameOrId($pdo, $authUsername, $authUserId);
+            if (!$liveDbStudent || strtolower(trim((string)($liveDbStudent['role'] ?? ''))) !== 'student') {
+                if (session_status() === PHP_SESSION_ACTIVE) {
+                    $_SESSION = [];
+                    @session_destroy();
+                }
+                jsonError('Your student account has been deleted. You have been logged out.', 403, [
+                    'code' => 'ACCOUNT_DELETED',
+                    'forceLogout' => true,
+                    'accountStatus' => 'deleted'
+                ]);
+            }
+            if (strtolower(trim((string)($liveDbStudent['status'] ?? 'active'))) !== 'active') {
+                if (session_status() === PHP_SESSION_ACTIVE) {
+                    $_SESSION = [];
+                    @session_destroy();
+                }
+                jsonError('Your student account has been deactivated. You have been logged out.', 403, [
+                    'code' => 'ACCOUNT_DEACTIVATED',
+                    'forceLogout' => true,
+                    'accountStatus' => $liveDbStudent['status'] ?? 'inactive'
+                ]);
+            }
+            $authUserId = (int)$liveDbStudent['id'];
+            $authUsername = $liveDbStudent['username'];
+            $authEmail = $liveDbStudent['email'] ?? ($sessionUser['email'] ?? '');
+            $authFullName = $liveDbStudent['full_name'] ?? ($sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? ''));
 
             $row = null;
             if ($authUserId > 0) {

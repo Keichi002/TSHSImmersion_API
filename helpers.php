@@ -375,23 +375,36 @@ function requireAuth(array $allowedRoles = []): array
                     (int)($user['id'] ?? 0)
                 );
             }
-            if ($liveUser) {
-                $liveStatus = strtolower(trim((string)($liveUser['status'] ?? 'active')));
-                if ($liveStatus !== 'active') {
+            if (!$liveUser) {
+                if (session_status() === PHP_SESSION_ACTIVE) {
                     $_SESSION = [];
-                    if (session_status() === PHP_SESSION_ACTIVE) {
-                        @session_destroy();
-                    }
-                    jsonError(
-                        'Your account has been deactivated by an administrator. You have been logged out.',
-                        403,
-                        [
-                            'code' => 'ACCOUNT_DEACTIVATED',
-                            'forceLogout' => true,
-                            'accountStatus' => $liveStatus
-                        ]
-                    );
+                    @session_destroy();
                 }
+                jsonError(
+                    'Your account has been deleted or removed by an administrator. You have been logged out.',
+                    403,
+                    [
+                        'code' => 'ACCOUNT_DELETED',
+                        'forceLogout' => true,
+                        'accountStatus' => 'deleted'
+                    ]
+                );
+            }
+            $liveStatus = strtolower(trim((string)($liveUser['status'] ?? 'active')));
+            if ($liveStatus !== 'active') {
+                $_SESSION = [];
+                if (session_status() === PHP_SESSION_ACTIVE) {
+                    @session_destroy();
+                }
+                jsonError(
+                    'Your account has been deactivated by an administrator. You have been logged out.',
+                    403,
+                    [
+                        'code' => 'ACCOUNT_DEACTIVATED',
+                        'forceLogout' => true,
+                        'accountStatus' => $liveStatus
+                    ]
+                );
             }
         } catch (Throwable $e) {
             // Do not mask auth flow on transient lookup errors
