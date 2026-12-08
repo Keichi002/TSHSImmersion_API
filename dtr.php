@@ -461,6 +461,17 @@ try {
                 }
             }
             $earlyMeta = extractEarlyLeaveMeta($r);
+            $rawTimeIn = trim((string)($r['time_in'] ?? ''));
+            $rawTimeOut = trim((string)($r['time_out'] ?? ''));
+            $isPlaceholderIn = ($rawTimeIn === '' || $rawTimeIn === '00:00:00' || $rawTimeIn === '00:00');
+            $isPlaceholderOut = ($rawTimeOut === '' || $rawTimeOut === '00:00:00' || $rawTimeOut === '00:00');
+            $statusLowerRow = strtolower(trim((string)($r['status'] ?? '')));
+            $hasAnyClockIn = (!$isPlaceholderIn || !empty($r['am_time_in']) || !empty($r['pm_time_in']));
+            $isAbsenceRow = in_array($statusLowerRow, ['absent', 'unexcused', 'excused', 'make-up duty', 'make-up completed'], true)
+                || (!$hasAnyClockIn && (!empty($r['absence_reason']) || !empty($r['make_up_location']) || $statusLowerRow === 'approved'));
+            $cleanTimeIn = ($isAbsenceRow || $isPlaceholderIn) ? null : $r['time_in'];
+            $cleanTimeOut = ($isAbsenceRow || $isPlaceholderOut) ? null : $r['time_out'];
+            $normalizedStatus = ($isAbsenceRow && $statusLowerRow === 'approved') ? 'Absent' : ucfirst($r['status'] ?? 'Present');
 
             return [
                 'id' => (int)$r['id'],
@@ -474,10 +485,10 @@ try {
                 'teacherUsername' => $r['teacher_username'] ?? null,
                 'date' => $r['shift_date'],
                 'shiftDate' => $r['shift_date'],
-                'timeIn' => $r['time_in'],
-                'timeInFormatted' => formatTime12H($r['time_in']),
-                'timeOut' => $r['time_out'],
-                'timeOutFormatted' => formatTime12H($r['time_out']),
+                'timeIn' => $cleanTimeIn,
+                'timeInFormatted' => formatTime12H($cleanTimeIn),
+                'timeOut' => $cleanTimeOut,
+                'timeOutFormatted' => formatTime12H($cleanTimeOut),
                 'amTimeIn' => $r['am_time_in'] ?? null,
                 'amTimeInFormatted' => formatTime12H($r['am_time_in'] ?? null),
                 'amTimeOut' => $r['am_time_out'] ?? null,
@@ -497,7 +508,7 @@ try {
                 'schoolYear' => $r['school_year'] ?? null,
                 'school_year' => $r['school_year'] ?? null,
                 'semester' => $r['semester'] ?? null,
-                'status' => ucfirst($r['status'] ?? 'Present'),
+                'status' => $normalizedStatus,
                 'verified' => ($r['teacher_status'] === 'verified' || in_array(strtolower((string)($r['status'] ?? '')), ['approved', 'excused', 'make-up completed', 'make-up duty'], true)),
                 'remarks' => $r['remarks'] ?? '',
                 'lateReason' => $r['late_reason'] ?? null,
@@ -1309,6 +1320,13 @@ try {
         $updates = [];
         $params = [];
 
+        $existingStatusLower = strtolower(trim((string)($record['status'] ?? '')));
+        $existingTimeIn = trim((string)($record['time_in'] ?? ''));
+        $existingHasRealIn = ($existingTimeIn !== '' && $existingTimeIn !== '00:00:00' && $existingTimeIn !== '00:00')
+            || !empty($record['am_time_in']) || !empty($record['pm_time_in']);
+        $isExistingAbsence = in_array($existingStatusLower, ['absent', 'unexcused', 'excused', 'make-up duty', 'make-up completed'], true)
+            || !$existingHasRealIn;
+
         if ($teacherStatus !== null) {
             $updates[] = 'teacher_status = ?';
             $params[] = $teacherStatus;
@@ -1318,8 +1336,16 @@ try {
             $params[] = $supervisorStatus;
         }
         if ($status !== null) {
+            $reqStatusLower = strtolower(trim((string)$status));
+            if ($isExistingAbsence && in_array($reqStatusLower, ['approved', 'present'], true)) {
+                $status = 'Absent';
+            }
             $updates[] = 'status = ?';
             $params[] = ucfirst($status);
+        }
+        if ($isExistingAbsence && ($existingTimeIn === '00:00:00' || $existingTimeIn === '00:00')) {
+            $updates[] = 'time_in = NULL';
+            $updates[] = 'time_out = NULL';
         }
         if ($remarks !== null) {
             $updates[] = 'remarks = ?';
