@@ -152,6 +152,66 @@ try {
                 }
                 $row['portal_username'] = $authUsername;
                 $row['has_face_registered'] = (!empty($row['face_descriptor']) || (!empty($sfRow['face_descriptor']))) ? 1 : 0;
+
+                // Enrich with assigned partner company & supervisor/coordinator details for Student Profile
+                $compName = trim((string)($row['company_assignment'] ?? ''));
+                if ($compName !== '' && !in_array(strtolower($compName), ['not assigned', 'unassigned', 'none', 'null'], true)) {
+                    try {
+                        $ptStmt = $pdo->prepare('SELECT name, industry_sector, address, contact_person, contact_number, email FROM partners WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1');
+                        $ptStmt->execute([$compName]);
+                        $ptRow = $ptStmt->fetch(PDO::FETCH_ASSOC);
+                        if ($ptRow) {
+                            $row['company_address'] = trim((string)($row['company_address'] ?? '')) ?: ($ptRow['address'] ?? '');
+                            $row['industry_sector'] = trim((string)($row['industry_sector'] ?? '')) ?: ($ptRow['industry_sector'] ?? '');
+                            $row['company_contact_person'] = trim((string)($row['company_contact_person'] ?? '')) ?: ($ptRow['contact_person'] ?? '');
+                            $row['company_contact'] = trim((string)($row['company_contact'] ?? '')) ?: ($ptRow['contact_number'] ?: ($ptRow['email'] ?? ''));
+                            $row['company_email'] = $ptRow['email'] ?? '';
+                        }
+                    } catch (Throwable $e) {}
+                }
+
+                try {
+                    $supIdVal = (int)($row['supervisor_id'] ?? 0);
+                    $supUserVal = trim((string)($row['supervisor_username'] ?? ''));
+                    $supRow = null;
+                    if ($supIdVal > 0 || $supUserVal !== '') {
+                        $supStmt = $pdo->prepare('SELECT full_name, username, contact_number, email FROM users WHERE ((? > 0 AND id = ?) OR (? != "" AND LOWER(TRIM(username)) = LOWER(TRIM(?)))) AND role = "supervisor" LIMIT 1');
+                        $supStmt->execute([$supIdVal, $supIdVal, $supUserVal, $supUserVal]);
+                        $supRow = $supStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+                    }
+                    if (!$supRow && $compName !== '' && !in_array(strtolower($compName), ['not assigned', 'unassigned', 'none', 'null'], true)) {
+                        $supStmt2 = $pdo->prepare('SELECT full_name, username, contact_number, email FROM users WHERE role = "supervisor" AND LOWER(TRIM(COALESCE(company_assignment, ""))) = LOWER(TRIM(?)) ORDER BY id ASC LIMIT 1');
+                        $supStmt2->execute([$compName]);
+                        $supRow = $supStmt2->fetch(PDO::FETCH_ASSOC) ?: null;
+                    }
+                    if ($supRow) {
+                        $row['supervisor_name'] = trim((string)($row['supervisor_name'] ?? '')) ?: ($supRow['full_name'] ?: ($supRow['username'] ?? ''));
+                        $row['workplace_supervisor'] = $row['supervisor_name'];
+                        $row['supervisor_contact'] = trim((string)($row['supervisor_contact'] ?? '')) ?: ($supRow['contact_number'] ?: ($supRow['email'] ?? ''));
+                        $row['supervisor_email'] = $supRow['email'] ?? '';
+                    }
+                } catch (Throwable $e) {}
+
+                if (empty($row['workplace_supervisor']) && !empty($row['company_contact_person'])) {
+                    $row['workplace_supervisor'] = $row['company_contact_person'];
+                }
+                if (empty($row['supervisor_contact']) && !empty($row['company_contact'])) {
+                    $row['supervisor_contact'] = $row['company_contact'];
+                }
+
+                try {
+                    $teaIdVal = (int)($row['teacher_id'] ?? 0);
+                    $teaUserVal = trim((string)($row['teacher_username'] ?? ''));
+                    if (empty($row['teacher_name']) && ($teaIdVal > 0 || $teaUserVal !== '')) {
+                        $teaStmt = $pdo->prepare('SELECT full_name FROM users WHERE (? > 0 AND id = ?) OR (? != "" AND LOWER(TRIM(username)) = LOWER(TRIM(?))) LIMIT 1');
+                        $teaStmt->execute([$teaIdVal, $teaIdVal, $teaUserVal, $teaUserVal]);
+                        $teaNameResolved = $teaStmt->fetchColumn();
+                        if ($teaNameResolved) {
+                            $row['teacher_name'] = $teaNameResolved;
+                        }
+                    }
+                } catch (Throwable $e) {}
+
                 $enrichedMe = attachEvaluationEligibilityToStudentRows($pdo, [$row]);
                 $row = $enrichedMe[0] ?? $row;
             }
@@ -162,6 +222,11 @@ try {
         $enrichedSelect = '
             SELECT 
                 sp.*,
+                pt.address AS company_address,
+                pt.industry_sector AS industry_sector,
+                pt.contact_person AS company_contact_person,
+                COALESCE(NULLIF(pt.contact_number, ""), NULLIF(pt.email, "")) AS company_contact,
+                pt.email AS company_email,
                 COALESCE(
                     NULLIF(sp.email, ""),
                     (SELECT sri.email FROM student_roster_imports sri
@@ -172,11 +237,11 @@ try {
                     ""
                 ) AS email,
                 u.username AS portal_username,
-                COALESCE(NULLIF(sp.supervisor_name, ""), sup_u.full_name) AS supervisor_name,
+                COALESCE(NULLIF(sp.supervisor_name, ""), NULLIF(sup_u.full_name, ""), pt.contact_person) AS supervisor_name,
                 COALESCE(NULLIF(sp.supervisor_username, ""), sup_u.username) AS supervisor_username,
                 COALESCE(NULLIF(sp.monitor_name, ""), mon_u.full_name) AS monitor_name,
                 COALESCE(NULLIF(sp.monitor_username, ""), mon_u.username) AS monitor_username,
-                sup_u.contact_number AS supervisor_contact,
+                COALESCE(NULLIF(sup_u.contact_number, ""), NULLIF(sup_u.email, ""), NULLIF(pt.contact_number, ""), pt.email) AS supervisor_contact,
                 sup_u.email AS supervisor_email,
                 COALESCE(NULLIF(sp.photo, ""), NULLIF(u.photo, ""), NULLIF(sp.face_photo, ""), NULLIF(sf.face_photo, "")) AS photo,
                 COALESCE(NULLIF(sp.face_photo, ""), NULLIF(sf.face_photo, "")) AS face_photo,
@@ -201,6 +266,7 @@ try {
             LEFT JOIN users u ON (u.id = sp.user_id AND u.role = "student")
             LEFT JOIN users sup_u ON (sup_u.id = sp.supervisor_id)
             LEFT JOIN users mon_u ON (mon_u.id = sp.monitor_id)
+            LEFT JOIN partners pt ON (LOWER(TRIM(pt.name)) = LOWER(TRIM(sp.company_assignment)))
             LEFT JOIN student_information_sheets sis ON (
                 sis.student_id = sp.id
                 OR LOWER(TRIM(sis.name)) = LOWER(TRIM(sp.full_name))
@@ -305,31 +371,42 @@ try {
                 }
             }
 
-            $stmt = $pdo->prepare($enrichedSelect . '
+            $isStrictMonitorRole = in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true);
+            $sectionMatchSql = $isStrictMonitorRole
+                ? '0 = 1'
+                : '(? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
+
+            $stmt = $pdo->prepare($enrichedSelect . "
                 WHERE (
                     (sp.teacher_id = ? AND sp.teacher_id > 0) 
-                    OR (sp.teacher_username = ? AND sp.teacher_username != "")
-                    OR (? != "" AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
-                    OR (? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))
+                    OR (sp.teacher_username = ? AND sp.teacher_username != \"\")
+                    OR (? != \"\" AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
+                    OR (sp.monitor_id = ? AND sp.monitor_id > 0)
+                    OR (? != \"\" AND LOWER(TRIM(COALESCE(sp.monitor_username, \"\"))) = LOWER(TRIM(?)))
+                    OR (? != \"\" AND LOWER(TRIM(COALESCE(sp.monitor_name, \"\"))) LIKE LOWER(TRIM(?)))
+                    OR {$sectionMatchSql}
                 )
-                AND (sp.full_name != ? OR ? = "")
+                AND (sp.full_name != ? OR ? = \"\")
                 GROUP BY sp.id
                 ORDER BY sp.full_name ASC
-            ');
-            $stmt->execute([
+            ");
+            $execParams = [
                 $teacherId,
                 $teacherUser,
                 $teacherName,
                 "%{$teacherName}%",
                 $teacherName,
-                $teacherSection,
-                $teacherSection,
-                $teacherTrack,
-                $teacherTrack,
-                $teacherTrack,
+                $teacherId,
+                $teacherUser,
+                $teacherUser,
                 $teacherName,
-                $teacherName
-            ]);
+                "%{$teacherName}%"
+            ];
+            if (!$isStrictMonitorRole) {
+                array_push($execParams, $teacherSection, $teacherSection, $teacherTrack, $teacherTrack, $teacherTrack);
+            }
+            array_push($execParams, $teacherName, $teacherName);
+            $stmt->execute($execParams);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
             jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
         }
@@ -665,6 +742,7 @@ try {
                 'schoolYear' => $schoolYear ?: '2026-2027',
                 'companyAssignment' => $companyAssignment,
                 'email' => $email,
+                'gender' => $gender,
                 'teacherId' => $teacherId,
                 'teacherUsername' => $teacherUsername,
                 'teacherName' => $teacherName,
@@ -737,6 +815,7 @@ try {
             'schoolYear' => $schoolYear ?: '2026-2027',
             'companyAssignment' => $companyAssignment,
             'email' => $email,
+            'gender' => $gender,
             'teacherId' => $teacherId,
             'teacherUsername' => $teacherUsername,
             'teacherName' => $teacherName

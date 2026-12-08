@@ -188,6 +188,10 @@ try {
                 } catch (Throwable $e) {}
             }
 
+            $adminExcludeSql = $role === 'admin'
+                ? " AND LOWER(COALESCE(a.author_role, 'admin')) NOT IN ('teacher', 'teacher_adviser', 'teacher_monitor', 'adviser', 'monitor') "
+                : '';
+
             $stmt = $pdo->prepare("
                 SELECT DISTINCT a.*, 
                        COALESCE(ar.is_read, 0) as is_read,
@@ -196,6 +200,7 @@ try {
                 FROM announcements a
                 LEFT JOIN announcement_recipients ar ON (ar.announcement_id = a.id AND LOWER(TRIM(ar.username)) = LOWER(?))
                 WHERE LOWER(a.status) = 'published'
+                  {$adminExcludeSql}
                   AND (
                       LOWER(TRIM(ar.username)) = LOWER(?)
                       OR (
@@ -252,9 +257,14 @@ try {
             $conditions[] = "(a.audience = 'Everyone' OR a.audience = 'all' OR LOWER(a.audience) LIKE ?)";
             $params[] = '%' . $normRole . '%';
             $conditions[] = "a.status = 'Published'";
-        } elseif ($audience !== '') {
-            $conditions[] = 'a.audience = ?';
-            $params[] = $audience;
+        } else {
+            if ($role === 'admin') {
+                $conditions[] = "LOWER(COALESCE(a.author_role, 'admin')) NOT IN ('teacher', 'teacher_adviser', 'teacher_monitor', 'adviser', 'monitor')";
+            }
+            if ($audience !== '') {
+                $conditions[] = 'a.audience = ?';
+                $params[] = $audience;
+            }
         }
 
         if (!empty($conditions)) {

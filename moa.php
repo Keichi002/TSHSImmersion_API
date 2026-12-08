@@ -16,7 +16,7 @@ define('GOV_ID_ALLOWED_EXT', serialize(['jpg', 'jpeg', 'png', 'gif', 'webp', 'pd
 
 define('MOA_UPLOAD_DIR',     __DIR__ . '/uploads/moas/');
 define('MOA_MAX_BYTES',      10 * 1024 * 1024);
-define('MOA_ALLOWED_EXT',    serialize(['pdf', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'doc', 'docx']));
+define('MOA_ALLOWED_EXT',    serialize(['pdf', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'doc', 'docx', 'xls', 'xlsx', 'csv']));
 
 function mapMoaSubmissionRow(array $row): array
 {
@@ -84,10 +84,18 @@ function handleMoaFileUpload(): ?array
         'image/webp',
         'application/msword',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.ms-excel',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/vnd.ms-office',
+        'application/x-ole-storage',
+        'application/cdfv2',
+        'text/csv',
+        'text/plain',
+        'application/csv',
         'application/octet-stream',
         'application/zip',
     ];
-    if (!in_array($mime, $allowedMimes, true)) {
+    if (!in_array(strtolower($mime), $allowedMimes, true)) {
         throw new RuntimeException('Invalid MOA file content type detected.');
     }
 
@@ -368,6 +376,161 @@ try {
         header('Content-Length: ' . filesize($fullPath));
         readfile($fullPath);
         exit;
+    }
+
+    if ($method === 'GET' && $action === 'preview') {
+        $sessionUser = requireAuth(['admin', 'teacher', 'monitor', 'adviser', 'coordinator', 'supervisor']);
+        $userRow = resolveMoaUserRecord($pdo, $sessionUser);
+        if (!$userRow) {
+            jsonError('Authenticated user not found.', 401);
+        }
+
+        $subId = isset($_GET['submission_id']) ? (int) $_GET['submission_id'] : (isset($_GET['id']) ? (int) $_GET['id'] : 0);
+        if ($subId <= 0) {
+            jsonError('Invalid MOA submission ID.', 400);
+        }
+
+        $stmt = $pdo->prepare('SELECT * FROM moa_submissions WHERE id = ? LIMIT 1');
+        $stmt->execute([$subId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row || empty($row['file_path'])) {
+            jsonError('MOA document file not found.', 404);
+        }
+
+        $dbRole = strtolower(trim((string) ($userRow['role'] ?? '')));
+        $dbSubRole = strtolower(trim((string) ($userRow['sub_role'] ?? '')));
+        $isMonitor = ($dbRole === 'monitor' || $dbSubRole === 'monitor');
+
+        if ($dbRole === 'supervisor') {
+            $supCompany = strtolower(trim((string) ($userRow['company_assignment'] ?? '')));
+            if ($supCompany === '' || $supCompany !== strtolower(trim((string) $row['company_name']))) {
+                jsonError('Access denied: You can only view MOA files for your assigned company.', 403);
+            }
+        } elseif ($isMonitor) {
+            $assigned = resolveMonitorAssignedCompanies($pdo, $userRow);
+            $assignedIds = array_map(fn($p) => (int) $p['id'], $assigned);
+            $isSender = ((int) $row['sender_id'] === (int) $userRow['id'])
+                || (strtolower(trim((string) $row['sender_username'])) === strtolower(trim((string) $userRow['username'])));
+            if (!$isSender && !in_array((int) $row['partner_id'], $assignedIds, true)) {
+                jsonError('Access denied: This MOA does not belong to your assigned company.', 403);
+            }
+        }
+
+        $fullPath = MOA_UPLOAD_DIR . basename((string) $row['file_path']);
+        if (!is_file($fullPath)) {
+            jsonError('MOA file is missing on server.', 404);
+        }
+
+        $fileName = (string) ($row['file_name'] ?: basename($fullPath));
+        $ext = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
+        $fileUrl = 'api/moa.php?action=download&submission_id=' . (int) $row['id'];
+
+        if (in_array($ext, ['jpg', 'jpeg', 'png', 'gif', 'webp'], true)) {
+            jsonSuccess([
+                'kind'     => 'image',
+                'ext'      => $ext,
+                'fileName' => $fileName,
+                'fileType' => $row['file_type'] ?? '',
+                'fileSize' => (int) ($row['file_size'] ?? filesize($fullPath)),
+                'fileUrl'  => $fileUrl
+            ]);
+        }
+
+        if ($ext === 'pdf') {
+            jsonSuccess([
+                'kind'     => 'pdf',
+                'ext'      => $ext,
+                'fileName' => $fileName,
+                'fileType' => $row['file_type'] ?? 'application/pdf',
+                'fileSize' => (int) ($row['file_size'] ?? filesize($fullPath)),
+                'fileUrl'  => $fileUrl
+            ]);
+        }
+
+        if (in_array($ext, ['xlsx', 'csv', 'xls'], true)) {
+            require_once __DIR__ . '/lib/SimpleXlsxReader.php';
+            $raw = file_get_contents($fullPath);
+            $isZipOrText = ($raw !== false && (substr($raw, 0, 4) === "PK\x03\x04" || $ext === 'csv' || strpos($raw, "\0") === false));
+            if ($isZipOrText) {
+                $sheets = SimpleXlsxReader::parseAllSheets($fullPath);
+                if (!empty($sheets)) {
+                    $previewSheets = array_map(function ($s) {
+                        $allRows = is_array($s['rows'] ?? null) ? $s['rows'] : [];
+                        return [
+                            'name'      => (string) ($s['name'] ?? 'Sheet'),
+                            'totalRows' => count($allRows),
+                            'rows'      => array_slice($allRows, 0, 250)
+                        ];
+                    }, $sheets);
+                    jsonSuccess([
+                        'kind'     => 'spreadsheet',
+                        'ext'      => $ext,
+                        'fileName' => $fileName,
+                        'fileUrl'  => $fileUrl,
+                        'sheets'   => $previewSheets
+                    ]);
+                }
+            }
+            jsonSuccess([
+                'kind'     => 'binary_office',
+                'ext'      => $ext,
+                'fileName' => $fileName,
+                'fileUrl'  => $fileUrl,
+                'message'  => 'This legacy spreadsheet format cannot be rendered inline. Use Download File to view it in Excel.'
+            ]);
+        }
+
+        if ($ext === 'docx') {
+            require_once __DIR__ . '/lib/SimpleXlsxReader.php';
+            $raw = file_get_contents($fullPath);
+            $paragraphs = [];
+            if ($raw !== false && substr($raw, 0, 4) === "PK\x03\x04") {
+                $entries = SimpleXlsxReader::unzip($raw);
+                foreach ($entries as $entryName => $entryData) {
+                    if (strtolower(ltrim(str_replace('\\', '/', $entryName), '/')) === 'word/document.xml') {
+                        $prevErr = libxml_use_internal_errors(true);
+                        $dom = new DOMDocument();
+                        if (@$dom->loadXML($entryData, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING)) {
+                            $xpath = new DOMXPath($dom);
+                            $pNodes = $xpath->query('//*[local-name()="p"]');
+                            if ($pNodes) {
+                                foreach ($pNodes as $pNode) {
+                                    $tNodes = $xpath->query('.//*[local-name()="t"]', $pNode);
+                                    $line = '';
+                                    if ($tNodes) {
+                                        foreach ($tNodes as $tNode) {
+                                            $line .= $tNode->textContent;
+                                        }
+                                    }
+                                    $line = trim($line);
+                                    if ($line !== '') {
+                                        $paragraphs[] = $line;
+                                    }
+                                }
+                            }
+                        }
+                        libxml_clear_errors();
+                        libxml_use_internal_errors($prevErr);
+                        break;
+                    }
+                }
+            }
+            jsonSuccess([
+                'kind'       => 'docx',
+                'ext'        => $ext,
+                'fileName'   => $fileName,
+                'fileUrl'    => $fileUrl,
+                'paragraphs' => $paragraphs
+            ]);
+        }
+
+        jsonSuccess([
+            'kind'     => 'binary_office',
+            'ext'      => $ext,
+            'fileName' => $fileName,
+            'fileUrl'  => $fileUrl,
+            'message'  => 'Inline preview is unavailable for this document format. Use Download File to open it on your device.'
+        ]);
     }
 
     if ($method === 'GET' && $action === 'submissions') {

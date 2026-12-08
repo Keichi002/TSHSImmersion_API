@@ -74,6 +74,9 @@ try {
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN lng_in DECIMAL(10,7) NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN lat_out DECIMAL(10,7) NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN lng_out DECIMAL(10,7) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records MODIFY COLUMN time_in TIME NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records MODIFY COLUMN status VARCHAR(50) NOT NULL DEFAULT 'Present'"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN make_up_location VARCHAR(255) NULL"); } catch (Throwable $e) {}
 
     $method = $_SERVER['REQUEST_METHOD'];
     try {
@@ -322,56 +325,63 @@ try {
         }
 
         if ($teacherId > 0 || $teacherUser !== '') {
+            $tRole = '';
             $tSection = '';
             $tTrack = '';
             try {
                 if ($teacherId > 0) {
-                    $tq = $pdo->prepare('SELECT section_assignment, track FROM users WHERE id = ? LIMIT 1');
+                    $tq = $pdo->prepare('SELECT role, section_assignment, track FROM users WHERE id = ? LIMIT 1');
                     $tq->execute([$teacherId]);
                 } else {
-                    $tq = $pdo->prepare('SELECT section_assignment, track FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+                    $tq = $pdo->prepare('SELECT role, section_assignment, track FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
                     $tq->execute([$teacherUser]);
                 }
                 if ($ti = $tq->fetch(PDO::FETCH_ASSOC)) {
+                    $tRole = strtolower(trim((string)($ti['role'] ?? '')));
                     $tSection = trim((string)($ti['section_assignment'] ?? ''));
                     $tTrack = trim((string)($ti['track'] ?? ''));
                 }
             } catch (Throwable $e) {}
 
-            $conditions[] = '(
+            $isMonitorDtrActor = in_array($tRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true);
+            $sectionCondSql = $isMonitorDtrActor
+                ? '0 = 1'
+                : '(? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
+
+            $spAssignCond = '
+                (teacher_id = ? AND ? > 0)
+                OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
+                OR (monitor_id = ? AND ? > 0)
+                OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?)))
+                OR ' . $sectionCondSql;
+
+            $spAssignParams = $isMonitorDtrActor
+                ? [$teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser]
+                : [$teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack];
+
+            $conditions[] = "(
                 dtr_records.teacher_id = ? 
-                OR (dtr_records.teacher_username IS NOT NULL AND dtr_records.teacher_username != "" AND LOWER(TRIM(dtr_records.teacher_username)) = LOWER(TRIM(?)))
+                OR (dtr_records.teacher_username IS NOT NULL AND dtr_records.teacher_username != \"\" AND LOWER(TRIM(dtr_records.teacher_username)) = LOWER(TRIM(?)))
                 OR dtr_records.student_id IN (
-                    SELECT id FROM student_profiles
-                    WHERE (teacher_id = ? AND ? > 0)
-                       OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))
+                    SELECT id FROM student_profiles WHERE {$spAssignCond}
                 )
                 OR dtr_records.student_id IN (
-                    SELECT user_id FROM student_profiles
-                    WHERE user_id IS NOT NULL AND (
-                        (teacher_id = ? AND ? > 0)
-                        OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                        OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))
-                    )
+                    SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spAssignCond})
                 )
-                OR dtr_records.username IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)))
-                OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))))))
-                OR LOWER(TRIM(COALESCE(dtr_records.student_name, ""))) IN (
-                    SELECT LOWER(TRIM(COALESCE(full_name, ""))) FROM student_profiles
-                    WHERE (teacher_id = ? AND ? > 0)
-                       OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))
+                OR dtr_records.username IN (SELECT email FROM student_profiles WHERE {$spAssignCond})
+                OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spAssignCond})))
+                OR LOWER(TRIM(COALESCE(dtr_records.student_name, \"\"))) IN (
+                    SELECT LOWER(TRIM(COALESCE(full_name, \"\"))) FROM student_profiles WHERE {$spAssignCond}
                 )
-            )';
-            array_push(
+            )";
+            $params = array_merge(
                 $params,
-                $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack,
-                $teacherId, $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack
+                [$teacherId, $teacherUser],
+                $spAssignParams,
+                $spAssignParams,
+                $spAssignParams,
+                $spAssignParams,
+                $spAssignParams
             );
         }
 
@@ -538,11 +548,15 @@ try {
                 'school_year' => $r['school_year'] ?? null,
                 'semester' => $r['semester'] ?? null,
                 'status' => ucfirst($r['status'] ?? 'Present'),
-                'verified' => ($r['teacher_status'] === 'verified' || strtolower($r['status']) === 'approved'),
+                'verified' => ($r['teacher_status'] === 'verified' || in_array(strtolower((string)($r['status'] ?? '')), ['approved', 'excused', 'make-up completed', 'make-up duty'], true)),
                 'remarks' => $r['remarks'] ?? '',
                 'lateReason' => $r['late_reason'] ?? null,
                 'late_reason' => $r['late_reason'] ?? null,
-                'reason' => $r['late_reason'] ?? null,
+                'absenceReason' => $r['absence_reason'] ?? null,
+                'absence_reason' => $r['absence_reason'] ?? null,
+                'makeUpLocation' => $r['make_up_location'] ?? null,
+                'make_up_location' => $r['make_up_location'] ?? null,
+                'reason' => ($r['absence_reason'] ?: ($r['late_reason'] ?? null)),
                 'timeoutReason' => $r['timeout_reason'] ?? null,
                 'timeout_reason' => $r['timeout_reason'] ?? null,
                 'earlyLeave' => $earlyMeta['earlyLeave'],
@@ -691,17 +705,17 @@ try {
             $rawStudentName = $sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? '');
         } else {
             $rawUsername = trim($input['username'] ?? '');
-            $rawStudentName = trim($input['studentName'] ?? '');
+            $rawStudentName = trim($input['studentName'] ?? ($input['student_name'] ?? ''));
         }
 
-        if (empty($rawUsername)) {
-            jsonError('Student username is required.', 400);
+        if ($rawUsername === '' && $rawStudentName === '') {
+            jsonError('Student username or name is required.', 400);
         }
 
-        $studentInfo = lookupStudentDetails($pdo, $rawUsername, $rawStudentName);
+        $studentInfo = lookupStudentDetails($pdo, $rawUsername !== '' ? $rawUsername : $rawStudentName, $rawStudentName !== '' ? $rawStudentName : $rawUsername);
         $studentId = $studentInfo['student_id'];
-        $studentName = $studentInfo['student_name'];
-        $username = $rawUsername;
+        $studentName = $studentInfo['student_name'] ?: $rawStudentName;
+        $username = $rawUsername !== '' ? $rawUsername : ($studentInfo['username'] ?? ($studentInfo['lrn'] ?: $studentName));
         $lrn = $studentInfo['lrn'];
         $section = $studentInfo['section'];
         $companyName = !empty($input['companyName']) ? trim($input['companyName']) : $studentInfo['company_name'];
@@ -710,7 +724,7 @@ try {
 
         $action = trim($input['action'] ?? ($_GET['action'] ?? ''));
         $isTimeOut = ($action === 'timeout' || $action === 'time_out' || !empty($input['timeOut']));
-        $isExistingRecordUpdate = $isTimeOut || in_array($action, ['log_dtr_entry', 'save_dtr_day', 'submit_timeout_reason', 'submit_forgot_timeout_reason'], true);
+        $isExistingRecordUpdate = $isTimeOut || in_array($action, ['log_dtr_entry', 'save_dtr_day', 'submit_timeout_reason', 'submit_forgot_timeout_reason', 'record_excuse_makeup', 'excuse_absence'], true);
 
         if ($actorRole === 'student' && !$isExistingRecordUpdate) {
             $resolvedCompLower = strtolower(trim((string)($studentInfo['company_name'] ?? '')));
@@ -758,6 +772,87 @@ try {
 
         
         
+        if (in_array($action, ['record_excuse_makeup', 'excuse_absence'], true)) {
+            if (!in_array($actorRole, ['teacher', 'admin', 'monitor'], true)) {
+                jsonError('Unauthorized: Only teachers or admins can record excused absences or make-up duties.', 403);
+            }
+
+            $shiftDate = trim($input['shiftDate'] ?? ($input['date'] ?? $serverDate));
+            if ($shiftDate === '' || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $shiftDate)) {
+                $shiftDate = $serverDate;
+            }
+            $requestedStatus = trim($input['status'] ?? 'Excused');
+            $allowedExcuseStatuses = ['Excused', 'Make-up Duty', 'Make-up Completed'];
+            $finalStatus = in_array($requestedStatus, $allowedExcuseStatuses, true) ? $requestedStatus : 'Excused';
+            $hoursRendered = max(0.0, min(80.0, round((float)($input['hoursRendered'] ?? ($input['hours_rendered'] ?? ($input['hours'] ?? 0))), 2)));
+            $reason = trim($input['reason'] ?? ($input['absenceReason'] ?? 'Excused'));
+            $makeUpLocation = trim($input['makeUpLocation'] ?? ($input['make_up_location'] ?? 'Host Company Site'));
+            $remarks = trim($input['remarks'] ?? 'Excused / make-up verified by coordinator');
+
+            $hPart = (int)floor($hoursRendered);
+            $mPart = (int)round(($hoursRendered - $hPart) * 60);
+            $durationText = "{$hPart}h {$mPart}m";
+
+            $existingStmt = $pdo->prepare('
+                SELECT id, time_in, status
+                FROM dtr_records
+                WHERE ((? > 0 AND student_id = ?) OR (? != "" AND LOWER(TRIM(COALESCE(username, ""))) = LOWER(TRIM(?))) OR (? != "" AND LOWER(TRIM(COALESCE(student_name, ""))) = LOWER(TRIM(?))))
+                  AND shift_date = ?
+                  AND (time_in IS NULL OR LOWER(COALESCE(status, "")) IN ("absent", "excused", "make-up duty", "make-up completed"))
+                ORDER BY id DESC LIMIT 1
+            ');
+            $existingStmt->execute([(int)$studentId, (int)$studentId, $username, $username, $studentName, $studentName, $shiftDate]);
+            $existingRow = $existingStmt->fetch(PDO::FETCH_ASSOC);
+
+            if ($existingRow && (int)$existingRow['id'] > 0) {
+                $savedId = (int)$existingRow['id'];
+                $upd = $pdo->prepare('
+                    UPDATE dtr_records
+                    SET status = ?, hours_rendered = ?, total_duration = ?, teacher_status = "verified",
+                        absence_reason = ?, make_up_location = ?, remarks = ?, verification_method = "coordinator"
+                    WHERE id = ?
+                ');
+                $upd->execute([$finalStatus, $hoursRendered, $durationText, $reason, $makeUpLocation, $remarks, $savedId]);
+            } else {
+                $ins = $pdo->prepare('
+                    INSERT INTO dtr_records (
+                        student_id, student_name, username, lrn, section, company_name,
+                        teacher_id, teacher_username, shift_date, time_in, time_out,
+                        total_duration, hours_rendered, teacher_status, status, absence_reason, make_up_location, remarks, verification_method
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, "verified", ?, ?, ?, ?, "coordinator")
+                ');
+                $ins->execute([
+                    $studentId, $studentName, $username, $lrn, $section, $companyName,
+                    $teacherId, $teacherUsername, $shiftDate,
+                    $durationText, $hoursRendered, $finalStatus, $reason, $makeUpLocation, $remarks
+                ]);
+                $savedId = (int)$pdo->lastInsertId();
+            }
+
+            syncStudentProfileHoursRendered($pdo, (int)$studentId, (string)$username, (string)$studentName, (string)($lrn ?? ''));
+            logAudit($pdo, $sessionUser['username'] ?? $teacherUsername, (int)($sessionUser['userId'] ?? ($sessionUser['id'] ?? 0)), 'RECORD_EXCUSE_MAKEUP', 'attendance', $savedId, 'success', "{$studentName} ({$shiftDate}) {$finalStatus}: {$hoursRendered}h at {$makeUpLocation}");
+
+            jsonSuccess([
+                'id' => $savedId,
+                'studentId' => $studentId,
+                'studentName' => $studentName,
+                'username' => $username,
+                'date' => $shiftDate,
+                'shiftDate' => $shiftDate,
+                'status' => $finalStatus,
+                'hours' => $hoursRendered,
+                'hoursRendered' => $hoursRendered,
+                'totalDuration' => $durationText,
+                'reason' => $reason,
+                'absenceReason' => $reason,
+                'makeUpLocation' => $makeUpLocation,
+                'verified' => true,
+                'teacherStatus' => 'verified',
+                'remarks' => $remarks,
+                'message' => "{$finalStatus} ({$hoursRendered}h) recorded and credited."
+            ]);
+        }
+
         if ($action === 'log_dtr_entry' || $action === 'save_dtr_day') {
             $shiftDate = trim($input['shiftDate'] ?? ($input['date'] ?? $serverDate));
             $amIn = !empty($input['amTimeIn']) ? trim($input['amTimeIn']) : null;
@@ -1262,7 +1357,7 @@ try {
     
     
     if ($method === 'PUT' || $method === 'PATCH') {
-        $actor = requireAuth(['teacher', 'supervisor', 'admin']);
+        $actor = requireAuth(['teacher', 'admin']);
         $input = getJsonInput();
         $id = (int)($input['id'] ?? $_GET['id'] ?? 0);
 
@@ -1282,6 +1377,9 @@ try {
         $supervisorStatus = $input['supervisorStatus'] ?? $input['supervisor_status'] ?? null;
         $status = $input['status'] ?? null;
         $remarks = $input['remarks'] ?? null;
+        $hoursInput = $input['hoursRendered'] ?? ($input['hours_rendered'] ?? ($input['hours'] ?? null));
+        $makeUpLocInput = $input['makeUpLocation'] ?? ($input['make_up_location'] ?? null);
+        $absenceReasonInput = $input['absenceReason'] ?? ($input['absence_reason'] ?? ($input['reason'] ?? null));
 
         $updates = [];
         $params = [];
@@ -1301,6 +1399,23 @@ try {
         if ($remarks !== null) {
             $updates[] = 'remarks = ?';
             $params[] = $remarks;
+        }
+        if ($hoursInput !== null && is_numeric($hoursInput)) {
+            $parsedHrs = max(0.0, min(80.0, round((float)$hoursInput, 2)));
+            $hPart = (int)floor($parsedHrs);
+            $mPart = (int)round(($parsedHrs - $hPart) * 60);
+            $updates[] = 'hours_rendered = ?';
+            $params[] = $parsedHrs;
+            $updates[] = 'total_duration = ?';
+            $params[] = "{$hPart}h {$mPart}m";
+        }
+        if ($makeUpLocInput !== null) {
+            $updates[] = 'make_up_location = ?';
+            $params[] = trim((string)$makeUpLocInput);
+        }
+        if ($absenceReasonInput !== null) {
+            $updates[] = 'absence_reason = ?';
+            $params[] = trim((string)$absenceReasonInput);
         }
 
         if (empty($updates)) {

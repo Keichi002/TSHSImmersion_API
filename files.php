@@ -153,21 +153,19 @@ try {
             $conditions[] = '(
                 files.teacher_id = ? 
                 OR (files.teacher_username = ? AND files.teacher_username != "")
-                OR files.student_id IN (SELECT id FROM student_profiles WHERE teacher_id = ? OR teacher_username = ?)
-                OR files.user_id IN (SELECT email FROM student_profiles WHERE teacher_id = ? OR teacher_username = ?)
-                OR files.user_id IN (SELECT full_name FROM student_profiles WHERE teacher_id = ? OR teacher_username = ?)
-                OR files.user_id IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND (teacher_id = ? OR teacher_username = ?)))
+                OR files.student_id IN (SELECT id FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
+                OR files.user_id IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
+                OR files.user_id IN (SELECT full_name FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
+                OR files.user_id IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))))
             )';
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
+            array_push(
+                $params,
+                $teacherId, $teacherUser,
+                $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
+                $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
+                $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
+                $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser
+            );
         }
 
         if ($category !== '') {
@@ -478,32 +476,6 @@ try {
                 $id
             );
         }
-
-        // Notify assigned supervisor if student is deployed to a company
-        try {
-            $studentComp = $studentInfo['company_assignment'] ?? '';
-            $supUsers = [];
-            if (!empty($studentComp)) {
-                $sStmt = $pdo->prepare("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' AND (company_assignment = ? OR company_assignment LIKE ?)");
-                $sStmt->execute([$studentComp, "%{$studentComp}%"]);
-                $supUsers = $sStmt->fetchAll(PDO::FETCH_COLUMN);
-            }
-            if (empty($supUsers)) {
-                $supList = $pdo->query("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' LIMIT 2")->fetchAll(PDO::FETCH_COLUMN);
-                $supUsers = $supList ?: [];
-            }
-            foreach ($supUsers as $supUser) {
-                createNotification(
-                    $pdo,
-                    $supUser,
-                    'supervisor',
-                    'document_submitted',
-                    'Trainee Document Submitted',
-                    "Trainee {$studentName} submitted {$documentName} (v{$version}).",
-                    $id
-                );
-            }
-        } catch (Throwable $e) {}
 
         $stmt = $pdo->prepare('SELECT * FROM files WHERE id = ?');
         $stmt->execute([$id]);
