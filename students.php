@@ -473,8 +473,9 @@ try {
             $monitoringScopeExtraSql = '';
             $monitoringScopeExtraParams = [];
             if ($requestedScope === 'monitoring') {
-                [$advMonSql, $monitoringScopeExtraParams] = buildMonitoringTabAdviserFilterSql('sp', $targetTeacherCtx, $pdo);
-                $monitoringScopeExtraSql = " AND {$advMonSql}";
+                // Monitoring scope: only students whose assigned monitor is this teacher.
+                $monitoringScopeExtraSql = " AND ({$monFallbackSql})";
+                $monitoringScopeExtraParams = $monFallbackParams;
             }
 
             $stmt = $pdo->prepare($enrichedSelect . "
@@ -545,12 +546,12 @@ try {
             $supWhere = [];
             $supParams = [];
             if ($supervisorId > 0) {
-                $supWhere[] = '(sp.supervisor_id = ? OR sp.id IN (SELECT student_id FROM student_assignments WHERE supervisor_id = ?))';
+                $supWhere[] = '(sp.supervisor_id = ? OR sp.id IN (SELECT sa.student_id FROM student_assignments sa WHERE sa.supervisor_id = ? AND COALESCE(sa.status, "assigned") != "withdrawn" AND (TRIM(COALESCE(sp.company_assignment, "")) = "" OR LOWER(TRIM(COALESCE(sp.company_assignment, ""))) = LOWER(TRIM(COALESCE(sa.partner_name, ""))))))';
                 $supParams[] = $supervisorId;
                 $supParams[] = $supervisorId;
             }
             if ($supervisorUsername !== '') {
-                $supWhere[] = '(LOWER(TRIM(COALESCE(sp.supervisor_username, ""))) = LOWER(TRIM(?)) OR sp.id IN (SELECT student_id FROM student_assignments WHERE LOWER(TRIM(COALESCE(supervisor_username, ""))) = LOWER(TRIM(?))))';
+                $supWhere[] = '(LOWER(TRIM(COALESCE(sp.supervisor_username, ""))) = LOWER(TRIM(?)) OR sp.id IN (SELECT sa.student_id FROM student_assignments sa WHERE LOWER(TRIM(COALESCE(sa.supervisor_username, ""))) = LOWER(TRIM(?)) AND COALESCE(sa.status, "assigned") != "withdrawn" AND (TRIM(COALESCE(sp.company_assignment, "")) = "" OR LOWER(TRIM(COALESCE(sp.company_assignment, ""))) = LOWER(TRIM(COALESCE(sa.partner_name, ""))))))';
                 $supParams[] = $supervisorUsername;
                 $supParams[] = $supervisorUsername;
             }
@@ -571,12 +572,12 @@ try {
 
         if ($company !== '') {
             $stmt = $pdo->prepare($enrichedSelect . '
-                WHERE (sp.company_assignment = ? OR sp.company_assignment LIKE ?)
+                WHERE LOWER(TRIM(COALESCE(sp.company_assignment, ""))) = LOWER(TRIM(?))
                 AND (u.id IS NOT NULL OR sp.user_id IS NOT NULL)
                 GROUP BY sp.id
                 ORDER BY sp.full_name ASC
             ');
-            $stmt->execute([$company, "%{$company}%"]);
+            $stmt->execute([$company]);
             $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
             jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
         }
@@ -1005,7 +1006,7 @@ try {
                         $upStmt = $pdo->prepare('
                             UPDATE student_profiles 
                             SET company_assignment = ?,
-                                partner_id = COALESCE(?, partner_id),
+                                partner_id = ?,
                                 supervisor_id = ?,
                                 supervisor_username = ?,
                                 supervisor_name = ?,
@@ -1036,6 +1037,7 @@ try {
                             if ($existingSaId) {
                                 $saUpd = $pdo->prepare('UPDATE student_assignments SET partner_id = ?, partner_name = ?, supervisor_id = ?, supervisor_username = ?, supervisor_name = ?, monitor_id = ?, monitor_username = ?, status = "assigned", updated_at = NOW() WHERE id = ?');
                                 $saUpd->execute([$partnerId, $targetCompany, $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername, $existingSaId]);
+                                $pdo->prepare('UPDATE student_assignments SET status = "withdrawn", updated_at = NOW() WHERE student_id = ? AND id != ? AND COALESCE(status, "assigned") != "withdrawn"')->execute([$spId, $existingSaId]);
                             } else {
                                 $saIns = $pdo->prepare('INSERT INTO student_assignments (student_id, student_name, partner_id, partner_name, coordinator_id, coordinator_name, supervisor_id, supervisor_username, supervisor_name, monitor_id, monitor_username, status, assigned_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "assigned", CURDATE())');
                                 $saIns->execute([$spId, $sFullName ?: 'Student', $partnerId, $targetCompany, $coordinatorId, $coordinatorName ?: 'Coordinator', $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername]);
@@ -1485,6 +1487,7 @@ try {
                 if ($existingSaId) {
                     $saUpd = $pdo->prepare('UPDATE student_assignments SET partner_id = ?, partner_name = ?, supervisor_id = ?, supervisor_username = ?, supervisor_name = ?, monitor_id = ?, monitor_username = ?, status = "assigned", updated_at = NOW() WHERE id = ?');
                     $saUpd->execute([$partnerIdToSet, $company, $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername, $existingSaId]);
+                    $pdo->prepare('UPDATE student_assignments SET status = "withdrawn", updated_at = NOW() WHERE student_id = ? AND id != ? AND COALESCE(status, "assigned") != "withdrawn"')->execute([$targetId, $existingSaId]);
                 } else {
                     $saIns = $pdo->prepare('INSERT INTO student_assignments (student_id, student_name, partner_id, partner_name, coordinator_id, coordinator_name, supervisor_id, supervisor_username, supervisor_name, monitor_id, monitor_username, status, assigned_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "assigned", CURDATE())');
                     $saIns->execute([$targetId, $fullName ?: ($existing['full_name'] ?? 'Student'), $partnerIdToSet, $company, $teacherId ?: null, $teacherName ?: 'Coordinator', $supervisorId, $supervisorUsername, $supervisorName, $monitorId, $monitorUsername]);

@@ -44,16 +44,10 @@ try {
         $stParams[] = $schoolYear;
     }
     if (!empty($teacherUsername)) {
-        if (!empty($callerCtx['isMonitor'])) {
-            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerCtx, $pdo);
-            $stWhere .= " AND {$monSql}";
-            $stParams = array_merge($stParams, $monParams);
-        } else {
-            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerCtx, $pdo);
-            [$advMonSql, $advMonParams] = buildMonitoringTabAdviserFilterSql('sp', $callerCtx, $pdo);
-            $stWhere .= " AND ((LOWER(TRIM(COALESCE(sp.teacher_username, ''))) = LOWER(TRIM(?)) AND {$advMonSql}) OR ({$monSql}))";
-            $stParams = array_merge($stParams, [$teacherUsername], $advMonParams, $monParams);
-        }
+        // Monitoring stats are strictly scoped to students whose assigned monitor is the caller.
+        [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerCtx, $pdo);
+        $stWhere .= " AND {$monSql}";
+        $stParams = array_merge($stParams, $monParams);
     }
 
     $totStmt = $pdo->prepare("SELECT COUNT(*) FROM student_profiles sp WHERE {$stWhere}");

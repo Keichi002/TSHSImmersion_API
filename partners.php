@@ -72,7 +72,7 @@ try {
                        COUNT(sp.id) as slots_taken,
                        GREATEST(0, p.slots_available - COUNT(sp.id)) as slots_remaining
                 FROM partners p
-                LEFT JOIN student_profiles sp ON (sp.partner_id = p.id OR LOWER(TRIM(sp.company_assignment)) = LOWER(TRIM(p.company_name))) AND sp.status = "active"
+                LEFT JOIN student_profiles sp ON (LOWER(TRIM(COALESCE(sp.company_assignment, ""))) = LOWER(TRIM(p.company_name)) OR (TRIM(COALESCE(sp.company_assignment, "")) = "" AND sp.partner_id = p.id)) AND sp.status = "active"
                 WHERE p.id = ?
                 GROUP BY p.id
             ');
