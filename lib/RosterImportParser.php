@@ -51,8 +51,12 @@ class RosterImportParser {
 
         $timestampIdx = -1;
         $nameIdx = -1;
+        $firstNameIdx = -1;
+        $middleNameIdx = -1;
+        $lastNameIdx = -1;
         $lrnIdx = -1;
         $emailIdx = -1;
+        $genderIdx = -1;
         $contactIdx = -1;
         $trackIdx = -1;
         $sectionIdx = -1;
@@ -64,12 +68,20 @@ class RosterImportParser {
             }
             if ($timestampIdx === -1 && preg_match('/submission\s*timestamp|^timestamp$|submitted\s*at|date\s*submitted/i', $clean)) {
                 $timestampIdx = $idx;
+            } elseif ($firstNameIdx === -1 && preg_match('/first\s*name|given\s*name/i', $clean)) {
+                $firstNameIdx = $idx;
+            } elseif ($middleNameIdx === -1 && preg_match('/middle\s*name|middle\s*initial/i', $clean)) {
+                $middleNameIdx = $idx;
+            } elseif ($lastNameIdx === -1 && preg_match('/last\s*name|surname|family\s*name/i', $clean)) {
+                $lastNameIdx = $idx;
             } elseif ($nameIdx === -1 && preg_match('/full\s*name|student\s*name|learner\s*name|^name$/i', $clean)) {
                 $nameIdx = $idx;
             } elseif ($lrnIdx === -1 && preg_match('/learner\s*reference\s*number|learner\s*ref|\blrn\b|ref\s*no/i', $clean)) {
                 $lrnIdx = $idx;
             } elseif ($emailIdx === -1 && preg_match('/contact\s*email|student\s*gmail|gmail|e?-?mail/i', $clean)) {
                 $emailIdx = $idx;
+            } elseif ($genderIdx === -1 && preg_match('/sex\s*\(\s*gender\s*\)|\bgender\b|\bsex\b/i', $clean)) {
+                $genderIdx = $idx;
             } elseif ($contactIdx === -1 && preg_match('/contact\s*no|contact\s*num|phone|mobile|cellphone|tel/i', $clean)) {
                 $contactIdx = $idx;
             } elseif ($contactIdx === -1 && preg_match('/\bcontact\b/i', $clean)) {
@@ -83,15 +95,20 @@ class RosterImportParser {
             }
         }
 
-        if ($nameIdx === -1 || $lrnIdx === -1 || $nameIdx === $lrnIdx) {
+        $hasNameCols = ($nameIdx !== -1) || ($firstNameIdx !== -1 && $lastNameIdx !== -1);
+        if (!$hasNameCols || $lrnIdx === -1 || ($nameIdx !== -1 && $nameIdx === $lrnIdx)) {
             return null;
         }
 
         return [
             'timestamp' => $timestampIdx,
             'name' => $nameIdx,
+            'firstName' => $firstNameIdx,
+            'middleName' => $middleNameIdx,
+            'lastName' => $lastNameIdx,
             'lrn' => $lrnIdx,
             'email' => $emailIdx,
+            'gender' => $genderIdx,
             'contact' => $contactIdx,
             'track' => $trackIdx,
             'section' => $sectionIdx,
@@ -178,8 +195,12 @@ class RosterImportParser {
             'columns' => [
                 'timestamp' => -1,
                 'name' => 0,
+                'firstName' => -1,
+                'middleName' => -1,
+                'lastName' => -1,
                 'lrn' => 1,
                 'email' => 2,
+                'gender' => -1,
                 'contact' => -1,
                 'track' => -1,
                 'section' => -1,
@@ -215,18 +236,31 @@ class RosterImportParser {
                 continue;
             }
 
-            $nameIdx = $cols['name'];
+            $nameIdx = $cols['name'] ?? -1;
+            $firstNameIdx = $cols['firstName'] ?? -1;
+            $middleNameIdx = $cols['middleName'] ?? -1;
+            $lastNameIdx = $cols['lastName'] ?? -1;
             $lrnIdx = $cols['lrn'];
             $emailIdx = $cols['email'];
+            $genderIdx = $cols['gender'] ?? -1;
             $contactIdx = $cols['contact'];
             $trackIdx = $cols['track'];
             $sectionIdx = $cols['section'];
             $companyIdx = $cols['company'];
 
-            $fullName = trim((string)($row[$nameIdx] ?? ''));
+            $firstName = $firstNameIdx >= 0 ? trim((string)($row[$firstNameIdx] ?? '')) : '';
+            $middleName = $middleNameIdx >= 0 ? trim((string)($row[$middleNameIdx] ?? '')) : '';
+            $lastName = $lastNameIdx >= 0 ? trim((string)($row[$lastNameIdx] ?? '')) : '';
+            $fullName = $nameIdx >= 0 ? trim((string)($row[$nameIdx] ?? '')) : '';
+            if ($fullName === '' && ($firstName !== '' || $lastName !== '')) {
+                $fullName = trim(implode(' ', array_filter([$firstName, $middleName, $lastName], fn($v) => $v !== '')));
+            }
+
             $rawLrn = trim((string)($row[$lrnIdx] ?? ''));
             $lrn = SimpleXlsxReader::normalizeScientificInteger($rawLrn);
             $email = $emailIdx >= 0 ? trim((string)($row[$emailIdx] ?? '')) : '';
+            $rawGender = $genderIdx >= 0 ? trim((string)($row[$genderIdx] ?? '')) : '';
+            $gender = self::normalizeGenderValue($rawGender);
             $contactNumber = $contactIdx >= 0 ? trim((string)($row[$contactIdx] ?? '')) : '';
             $track = ($trackIdx >= 0 && !empty($row[$trackIdx])) ? trim((string)$row[$trackIdx]) : '';
             $section = ($sectionIdx >= 0 && !empty($row[$sectionIdx])) ? trim((string)$row[$sectionIdx]) : '';
@@ -240,7 +274,7 @@ class RosterImportParser {
             // Fallback: inspect other cells in the row for an email address
             if ($email === '') {
                 foreach ($row as $cIdx => $cellVal) {
-                    if ($cIdx === $nameIdx || $cIdx === $lrnIdx || $cIdx === ($cols['timestamp'] ?? -1)) {
+                    if (in_array($cIdx, [$nameIdx, $firstNameIdx, $middleNameIdx, $lastNameIdx, $lrnIdx, $genderIdx, $cols['timestamp'] ?? -1], true)) {
                         continue;
                     }
                     $candidate = preg_replace('/^mailto:/i', '', trim((string)$cellVal));
@@ -282,8 +316,12 @@ class RosterImportParser {
             $extracted[] = [
                 'rowNum' => $rowNum,
                 'fullName' => $fullName,
+                'firstName' => $firstName,
+                'middleName' => $middleName,
+                'lastName' => $lastName,
                 'lrn' => $lrn,
                 'email' => $email,
+                'gender' => $gender,
                 'contactNumber' => $contactNumber,
                 'track' => $track,
                 'section' => $section,
@@ -292,6 +330,20 @@ class RosterImportParser {
         }
 
         return $extracted;
+    }
+
+    public static function normalizeGenderValue(string $raw): string {
+        $clean = strtolower(trim($raw));
+        if ($clean === '' || in_array($clean, ['sex (gender)', 'gender', 'sex'], true)) {
+            return '';
+        }
+        if ($clean === 'm' || $clean === 'male') {
+            return 'Male';
+        }
+        if ($clean === 'f' || $clean === 'female') {
+            return 'Female';
+        }
+        return trim($raw);
     }
 
     private static function startsNonStudentSection(array $row): bool {
@@ -368,8 +420,12 @@ class RosterImportParser {
             'tip:',
             'note:',
             'full name (e.g.',
+            'first name (e.g.',
+            'last name (e.g.',
+            'submission timestamp',
             'lrn (e.g.',
             'contact email (johnleof',
+            'sex (gender)',
         ];
         foreach ($bannerPrefixes as $prefix) {
             if (strpos($firstLower, $prefix) === 0 || ($nameLower !== '' && strpos($nameLower, $prefix) === 0)) {

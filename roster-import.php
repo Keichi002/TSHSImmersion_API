@@ -18,6 +18,7 @@ try {
     }
 
     $pdo = getConnection();
+    ensureStudentProfileNameColumns($pdo);
     $sessionUser = requireAuth(['teacher', 'admin']);
     $teacherId = (int)($sessionUser['id'] ?? 0);
     $teacherUsername = $sessionUser['username'] ?? '';
@@ -110,7 +111,7 @@ try {
     $parsedRows = $parsedRoster['rows'] ?? [];
     $selectedSheetName = $parsedRoster['sheetName'] ?? '';
     if (empty($parsedRows)) {
-        jsonError('No readable student rows found in the uploaded file. Please ensure the sheet has headers (Submission Timestamp, Full Name, Learner Reference Number (LRN), Contact Email or Full Name, LRN, Gmail) and data rows.', 400);
+        jsonError('No readable student rows found in the uploaded file. Please ensure the sheet has headers (Timestamp / Submission Timestamp, First Name, Last Name, LRN / Learner Reference Number (LRN), Contact Email, SEX (Gender)) and data rows.', 400);
     }
 
     $addedCount = 0;
@@ -127,15 +128,19 @@ try {
     $spCheckStmt = $pdo->prepare('SELECT id, teacher_id FROM student_profiles WHERE lrn = ?');
     $spUpsertStmt = $pdo->prepare('
         INSERT INTO student_profiles (
-            full_name, lrn, email, contact_number, track, section, school_year, company_assignment, status,
+            full_name, first_name, middle_name, last_name, lrn, email, gender, contact_number, track, section, school_year, company_assignment, status,
             teacher_id, teacher_username, teacher_name
         ) VALUES (
-            ?, ?, ?, ?, ?, ?, "2026-2027", ?, "active",
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "2026-2027", ?, "active",
             ?, ?, ?
         )
         ON DUPLICATE KEY UPDATE
             full_name = VALUES(full_name),
+            first_name = COALESCE(NULLIF(VALUES(first_name), ""), first_name),
+            middle_name = COALESCE(NULLIF(VALUES(middle_name), ""), middle_name),
+            last_name = COALESCE(NULLIF(VALUES(last_name), ""), last_name),
             email = COALESCE(NULLIF(VALUES(email), ""), NULLIF(email, "")),
+            gender = COALESCE(NULLIF(VALUES(gender), ""), gender),
             contact_number = COALESCE(VALUES(contact_number), contact_number),
             track = COALESCE(VALUES(track), track),
             section = COALESCE(VALUES(section), section),
@@ -153,9 +158,26 @@ try {
 
     foreach ($parsedRows as $entry) {
         $rowNum = (int)($entry['rowNum'] ?? 0);
+        $rawFirstName = trim((string)($entry['firstName'] ?? ''));
+        $rawMiddleName = trim((string)($entry['middleName'] ?? ''));
+        $rawLastName = trim((string)($entry['lastName'] ?? ''));
         $fullName = formatFormalTitleCase((string)($entry['fullName'] ?? ''));
+        if ($fullName === '' && ($rawFirstName !== '' || $rawLastName !== '')) {
+            $fullName = formatFormalTitleCase(trim(implode(' ', array_filter([$rawFirstName, $rawMiddleName, $rawLastName], fn($v) => $v !== ''))));
+        }
+        $nameParts = resolvePersonNameParts([
+            'fullName' => $fullName,
+            'firstName' => $rawFirstName,
+            'middleName' => $rawMiddleName,
+            'lastName' => $rawLastName,
+        ]);
+        $firstName = $nameParts['firstName'];
+        $middleName = $nameParts['middleName'];
+        $lastName = $nameParts['lastName'];
+        $fullName = $nameParts['fullName'] !== '' ? formatFormalTitleCase($nameParts['fullName']) : $fullName;
         $lrn = trim((string)($entry['lrn'] ?? ''));
         $email = strtolower(trim((string)($entry['email'] ?? '')));
+        $gender = trim((string)($entry['gender'] ?? ''));
         $contactNumber = trim((string)($entry['contactNumber'] ?? ''));
         $track = !empty($entry['track']) ? trim((string)$entry['track']) : ($teacherTrack !== '' ? $teacherTrack : 'TVL-ICT');
         $section = !empty($entry['section']) ? formatFormalTitleCase((string)$entry['section']) : ($teacherSection !== '' ? formatFormalTitleCase($teacherSection) : 'A');
@@ -175,8 +197,11 @@ try {
             $previewRows[] = [
                 'row' => $rowNum,
                 'name' => $fullName,
+                'firstName' => $firstName,
+                'lastName' => $lastName,
                 'lrn' => $lrn,
                 'email' => $email,
+                'gender' => $gender,
                 'contact' => $contactNumber,
                 'track' => $track,
                 'section' => $section,
@@ -203,8 +228,11 @@ try {
                 $previewRows[] = [
                     'row' => $rowNum,
                     'name' => $fullName,
+                    'firstName' => $firstName,
+                    'lastName' => $lastName,
                     'lrn' => $lrn,
                     'email' => $email,
+                    'gender' => $gender,
                     'contact' => $contactNumber,
                     'track' => $track,
                     'section' => $section,
@@ -231,8 +259,11 @@ try {
             $previewRows[] = [
                 'row' => $rowNum,
                 'name' => $fullName,
+                'firstName' => $firstName,
+                'lastName' => $lastName,
                 'lrn' => $lrn,
                 'email' => $email,
+                'gender' => $gender,
                 'contact' => $contactNumber,
                 'track' => $track,
                 'section' => $section,
@@ -244,8 +275,12 @@ try {
 
         $spUpsertStmt->execute([
             $fullName,
+            $firstName !== '' ? $firstName : null,
+            $middleName !== '' ? $middleName : null,
+            $lastName !== '' ? $lastName : null,
             $lrn,
             $email !== '' ? $email : null,
+            $gender !== '' ? $gender : null,
             $contactNumber !== '' ? $contactNumber : null,
             $track,
             $section,
@@ -289,8 +324,12 @@ try {
         $importedRows[] = [
             'name' => $fullName,
             'fullName' => $fullName,
+            'firstName' => $firstName,
+            'middleName' => $middleName,
+            'lastName' => $lastName,
             'lrn' => $lrn,
             'email' => $email,
+            'gender' => $gender,
             'contact' => $contactNumber,
             'contactNumber' => $contactNumber,
             'track' => $track,
