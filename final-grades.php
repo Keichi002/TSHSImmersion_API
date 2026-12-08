@@ -152,10 +152,19 @@ try {
             $params[] = $adviserUsername;
         }
 
-        if ($role === 'teacher' && $studentId <= 0 && $adviserUsername === '') {
-            $conditions[] = "(sp.teacher_username = ? OR sp.teacher_id = ?)";
-            $params[]     = $username;
-            $params[]     = $actorId;
+        if (in_array($role, ['teacher', 'adviser', 'monitor', 'teacher_monitor', 'teacher_adviser'], true) && $studentId <= 0 && $adviserUsername === '') {
+            $tCtx = resolveTeacherMonitorContext($pdo, (int)$actorId, $username, $sessionUser);
+            if ($tCtx['isMonitor']) {
+                [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $tCtx);
+                $conditions[] = $monSql;
+                $params = array_merge($params, $monParams);
+            } else {
+                $conditions[] = "(sp.teacher_username = ? OR sp.teacher_id = ? OR sp.monitor_username = ? OR sp.monitor_id = ?)";
+                $params[]     = $username;
+                $params[]     = $actorId;
+                $params[]     = $username;
+                $params[]     = $actorId;
+            }
         }
 
         if ($role === 'supervisor') {

@@ -26,9 +26,12 @@ try {
     }
 
     $teacherUsername = trim($_GET['teacher_username'] ?? '');
-    if ($actorRole === 'teacher') {
-        $teacherUsername = $sessionUser['username'] ?? '';
+    if (in_array($actorRole, ['teacher', 'adviser', 'monitor'], true)) {
+        $teacherUsername = $sessionUser['username'] ?? $teacherUsername;
     }
+    $callerCtx = ($teacherUsername !== '')
+        ? resolveTeacherMonitorContext($pdo, (int)($sessionUser['id'] ?? 0), $teacherUsername, $sessionUser)
+        : ['isMonitor' => false];
 
     $schoolYear = trim($_GET['school_year'] ?? '2026-2027');
     $semester = trim($_GET['semester'] ?? '1st Semester');
@@ -41,9 +44,15 @@ try {
         $stParams[] = $schoolYear;
     }
     if (!empty($teacherUsername)) {
-        $stWhere .= " AND (sp.teacher_username = ? OR sp.monitor_username = ?)";
-        $stParams[] = $teacherUsername;
-        $stParams[] = $teacherUsername;
+        if (!empty($callerCtx['isMonitor'])) {
+            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerCtx);
+            $stWhere .= " AND {$monSql}";
+            $stParams = array_merge($stParams, $monParams);
+        } else {
+            $stWhere .= " AND (sp.teacher_username = ? OR sp.monitor_username = ?)";
+            $stParams[] = $teacherUsername;
+            $stParams[] = $teacherUsername;
+        }
     }
 
     $totStmt = $pdo->prepare("SELECT COUNT(*) FROM student_profiles sp WHERE {$stWhere}");

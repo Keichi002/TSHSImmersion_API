@@ -59,9 +59,18 @@ try {
             $params[] = $username;
         }
         if ($teacherId > 0 || $teacherUser !== '') {
-            $query .= ' AND (sp.teacher_id = ? OR sp.teacher_username = ?)';
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
+            $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser, $sessionUser);
+            if ($tCtx['isMonitor']) {
+                [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $tCtx);
+                $query .= " AND {$monSql}";
+                $params = array_merge($params, $monParams);
+            } else {
+                $query .= ' AND (sp.teacher_id = ? OR sp.teacher_username = ? OR sp.monitor_id = ? OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)))';
+                $params[] = $teacherId;
+                $params[] = $teacherUser;
+                $params[] = $teacherId;
+                $params[] = $teacherUser;
+            }
         }
         if (!empty($date)) {
             $query .= ' AND ar.absence_date = ?';

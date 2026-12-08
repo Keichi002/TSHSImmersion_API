@@ -66,26 +66,11 @@ try {
             $adviserTrack   = trim((string)($sessionUser['track'] ?? ''));
 
             $isTeacherScope = in_array($callerRole, ['teacher', 'adviser', 'monitor', 'coordinator', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor'], true);
-            if ($isTeacherScope && ($adviserSection === '' || $adviserTrack === '' || $callerId <= 0) && ($callerId > 0 || $callerUser !== '')) {
-                try {
-                    $uClauses = [];
-                    $uParams  = [];
-                    if ($callerId > 0) {
-                        $uClauses[] = 'id = ?';
-                        $uParams[]  = $callerId;
-                    }
-                    if ($callerUser !== '') {
-                        $uClauses[] = 'LOWER(TRIM(username)) = LOWER(TRIM(?))';
-                        $uParams[]  = $callerUser;
-                    }
-                    $uSecStmt = $pdo->prepare('SELECT id, section_assignment, track FROM users WHERE ' . implode(' OR ', $uClauses) . ' LIMIT 1');
-                    $uSecStmt->execute($uParams);
-                    if ($uSecRow = $uSecStmt->fetch(PDO::FETCH_ASSOC)) {
-                        if ($callerId <= 0) $callerId = (int)$uSecRow['id'];
-                        if ($adviserSection === '') $adviserSection = trim((string)($uSecRow['section_assignment'] ?? ''));
-                        if ($adviserTrack === '') $adviserTrack = trim((string)($uSecRow['track'] ?? ''));
-                    }
-                } catch (Throwable $e) {}
+            $callerMonitorCtx = $isTeacherScope ? resolveTeacherMonitorContext($pdo, $callerId, $callerUser, $sessionUser) : ['isMonitor' => false, 'section' => '', 'track' => ''];
+            if ($isTeacherScope) {
+                if ($callerId <= 0 && $callerMonitorCtx['id'] > 0) $callerId = $callerMonitorCtx['id'];
+                if ($adviserSection === '') $adviserSection = $callerMonitorCtx['section'];
+                if ($adviserTrack === '') $adviserTrack = $callerMonitorCtx['track'];
             }
 
             $schoolYear = trim($_GET['school_year'] ?? ($_GET['schoolYear'] ?? ''));
@@ -95,8 +80,14 @@ try {
             $teacherUser = trim($_GET['teacher_username'] ?? ($_GET['teacher'] ?? ''));
             $companyName = trim($_GET['company'] ?? ($_GET['company_name'] ?? ''));
 
-            $applyTeacherScope = static function (string &$q, array &$params, string $spAlias = 'sp') use ($isTeacherScope, $callerUser, $callerId, $adviserSection, $adviserTrack): void {
-                if (!$isTeacherScope || $callerUser === '') return;
+            $applyTeacherScope = static function (string &$q, array &$params, string $spAlias = 'sp') use ($isTeacherScope, $callerUser, $callerId, $adviserSection, $adviserTrack, $callerMonitorCtx): void {
+                if (!$isTeacherScope || ($callerUser === '' && $callerId <= 0)) return;
+                if (!empty($callerMonitorCtx['isMonitor'])) {
+                    [$monSql, $monParams] = buildStudentMonitorScopeSql($spAlias, $callerMonitorCtx);
+                    $q .= " AND {$monSql}";
+                    foreach ($monParams as $mp) $params[] = $mp;
+                    return;
+                }
                 if ($adviserSection !== '') {
                     $q .= " AND ({$spAlias}.teacher_username = ? OR {$spAlias}.monitor_username = ? OR (? > 0 AND {$spAlias}.teacher_id = ?) OR (LOWER(TRIM({$spAlias}.section)) = LOWER(TRIM(?)) AND (? = '' OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM({$spAlias}.strand), ''), TRIM({$spAlias}.track), '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')) OR LOWER(REPLACE(TRIM(COALESCE({$spAlias}.track, '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')))))";
                     $params[] = $callerUser;
@@ -283,7 +274,11 @@ try {
                     if ($section)    { $q .= ' AND COALESCE(NULLIF(d.section, ""), sp.section) = ?'; $params[] = $section; }
                     if ($companyName){ $q .= ' AND d.company_name LIKE ?'; $params[] = "%{$companyName}%"; }
                     if ($isTeacherScope && ($callerUser !== '' || $callerId > 0)) {
-                        if ($adviserSection !== '') {
+                        if (!empty($callerMonitorCtx['isMonitor'])) {
+                            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerMonitorCtx);
+                            $q .= " AND {$monSql}";
+                            foreach ($monParams as $mp) $params[] = $mp;
+                        } elseif ($adviserSection !== '') {
                             $q .= ' AND (LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND sp.teacher_id = ?) OR (LOWER(TRIM(COALESCE(NULLIF(d.section, ""), sp.section))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))))';
                             $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $adviserSection; $params[] = $adviserTrack; $params[] = $adviserTrack; $params[] = $adviserTrack;
                         } else {
@@ -580,24 +575,29 @@ try {
         }
 
         if ($teacherId > 0 || $teacherUser2 !== '') {
-            $tSubWhere = [];
-            $tSubParams = [];
-            if ($teacherId > 0) {
-                $tSubWhere[] = 'sp2.teacher_id = ? OR sp2.monitor_id = ?';
-                $tSubParams[] = $teacherId;
-                $tSubParams[] = $teacherId;
+            $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser2, $sessionUser);
+            if ($tCtx['isMonitor']) {
+                [$tPred, $tSubParams] = buildStudentMonitorScopeSql('sp2', $tCtx);
+            } else {
+                $tSubWhere = [];
+                $tSubParams = [];
+                if ($teacherId > 0) {
+                    $tSubWhere[] = 'sp2.teacher_id = ? OR sp2.monitor_id = ?';
+                    $tSubParams[] = $teacherId;
+                    $tSubParams[] = $teacherId;
+                }
+                if ($teacherUser2 !== '') {
+                    $tSubWhere[] = 'LOWER(TRIM(sp2.teacher_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(sp2.monitor_username)) = LOWER(TRIM(?))';
+                    $tSubParams[] = $teacherUser2;
+                    $tSubParams[] = $teacherUser2;
+                }
+                $adviserSection = $tCtx['section'];
+                if ($adviserSection !== '') {
+                    $tSubWhere[] = 'LOWER(TRIM(sp2.section)) = LOWER(TRIM(?))';
+                    $tSubParams[] = $adviserSection;
+                }
+                $tPred = implode(' OR ', $tSubWhere);
             }
-            if ($teacherUser2 !== '') {
-                $tSubWhere[] = 'LOWER(TRIM(sp2.teacher_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(sp2.monitor_username)) = LOWER(TRIM(?))';
-                $tSubParams[] = $teacherUser2;
-                $tSubParams[] = $teacherUser2;
-            }
-            $adviserSection = ($callerRole === 'teacher') ? trim((string)($sessionUser['section_assignment'] ?? '')) : '';
-            if ($adviserSection !== '') {
-                $tSubWhere[] = 'LOWER(TRIM(sp2.section)) = LOWER(TRIM(?))';
-                $tSubParams[] = $adviserSection;
-            }
-            $tPred = implode(' OR ', $tSubWhere);
             $conditions[] = "(
                 LOWER(TRIM(j.username)) IN (SELECT LOWER(TRIM(u.username)) FROM users u INNER JOIN student_profiles sp2 ON sp2.user_id = u.id WHERE {$tPred})
                 OR LOWER(TRIM(j.username)) IN (SELECT LOWER(TRIM(sp2.email)) FROM student_profiles sp2 WHERE sp2.email IS NOT NULL AND sp2.email != '' AND ({$tPred}))

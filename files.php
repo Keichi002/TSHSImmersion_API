@@ -150,22 +150,34 @@ try {
         }
 
         if ($teacherId > 0 || $teacherUser !== '') {
-            $conditions[] = '(
-                files.teacher_id = ? 
-                OR (files.teacher_username = ? AND files.teacher_username != "")
-                OR files.student_id IN (SELECT id FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
-                OR files.user_id IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
-                OR files.user_id IN (SELECT full_name FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
-                OR files.user_id IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))))
-            )';
-            array_push(
-                $params,
-                $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser
-            );
+            $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser);
+            if ($tCtx['isMonitor']) {
+                [$monSql, $monParams] = buildStudentMonitorScopeSql('student_profiles', $tCtx);
+                $conditions[] = "(
+                    files.student_id IN (SELECT id FROM student_profiles WHERE {$monSql})
+                    OR files.user_id IN (SELECT email FROM student_profiles WHERE {$monSql})
+                    OR files.user_id IN (SELECT full_name FROM student_profiles WHERE {$monSql})
+                    OR files.user_id IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$monSql})))
+                )";
+                $params = array_merge($params, $monParams, $monParams, $monParams, $monParams);
+            } else {
+                $conditions[] = '(
+                    files.teacher_id = ? 
+                    OR (files.teacher_username = ? AND files.teacher_username != "")
+                    OR files.student_id IN (SELECT id FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
+                    OR files.user_id IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
+                    OR files.user_id IN (SELECT full_name FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
+                    OR files.user_id IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))))
+                )';
+                array_push(
+                    $params,
+                    $teacherId, $teacherUser,
+                    $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
+                    $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
+                    $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
+                    $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser
+                );
+            }
         }
 
         if ($category !== '') {

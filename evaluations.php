@@ -73,17 +73,25 @@ try {
         }
 
         if ($teacherId > 0 || $teacherUser !== '') {
-            $conditions[] = '(
-                username IN (SELECT username FROM users WHERE id IN (SELECT id FROM student_profiles WHERE teacher_id = ? OR teacher_username = ?))
-                OR username IN (SELECT email FROM student_profiles WHERE teacher_id = ? OR teacher_username = ?)
-                OR student_name IN (SELECT full_name FROM student_profiles WHERE teacher_id = ? OR teacher_username = ?)
-            )';
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
-            $params[] = $teacherId;
-            $params[] = $teacherUser;
+            $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser);
+            if ($tCtx['isMonitor']) {
+                [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $tCtx);
+                $conditions[] = "(
+                    username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles sp WHERE sp.user_id IS NOT NULL AND ({$monSql})))
+                    OR username IN (SELECT email FROM student_profiles sp WHERE sp.email IS NOT NULL AND sp.email != '' AND ({$monSql}))
+                    OR student_name IN (SELECT full_name FROM student_profiles sp WHERE sp.full_name IS NOT NULL AND sp.full_name != '' AND ({$monSql}))
+                )";
+                $params = array_merge($params, $monParams, $monParams, $monParams);
+            } else {
+                $spTeacherPred = '((sp.teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR (sp.monitor_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)))';
+                $spParams = [$teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser];
+                $conditions[] = "(
+                    username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles sp WHERE sp.user_id IS NOT NULL AND {$spTeacherPred}))
+                    OR username IN (SELECT email FROM student_profiles sp WHERE sp.email IS NOT NULL AND sp.email != '' AND {$spTeacherPred})
+                    OR student_name IN (SELECT full_name FROM student_profiles sp WHERE sp.full_name IS NOT NULL AND sp.full_name != '' AND {$spTeacherPred})
+                )";
+                $params = array_merge($params, $spParams, $spParams, $spParams);
+            }
         }
 
         if ($companyName !== '') {

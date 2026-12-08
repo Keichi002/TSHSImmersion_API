@@ -1246,6 +1246,10 @@ try {
             } catch (Throwable $e) {}
         }
 
+        if ($isTeacherOrMonitorRole && $companyAssignment !== '' && function_exists('syncCompanyMonitorStudents')) {
+            syncCompanyMonitorStudents($pdo, parseCompanyAssignmentList($companyAssignment));
+        }
+
         if ($role === 'student') {
             $lrn = trim($input['lrn'] ?? '');
             if ($lrn === '') {
@@ -1468,6 +1472,10 @@ try {
                     'teacherName'     => $teacherName,
                 ]);
             } catch (Throwable $e) {}
+
+            if ($companyAssignment !== '' && !in_array(strtolower($companyAssignment), ['not assigned', 'unassigned', 'none', 'null'], true) && function_exists('syncCompanyMonitorStudents')) {
+                syncCompanyMonitorStudents($pdo, [$companyAssignment]);
+            }
 
             $targetEmail = $email !== '' ? $email : "{$username}@tshs.edu.ph";
             $emailSent = false;
@@ -1911,6 +1919,16 @@ try {
             } catch (Throwable $e) {}
         }
 
+        if (($isTeacherOrMonitorEdit || in_array($existingRoleLower, ['teacher', 'adviser', 'monitor'], true) || $existingSubRoleLower === 'monitor') && function_exists('syncCompanyMonitorStudents')) {
+            $touchedCompanies = array_merge(
+                parseCompanyAssignmentList((string)($existing['company_assignment'] ?? '')),
+                parseCompanyAssignmentList((string)($companyAssignment ?? ''))
+            );
+            if (!empty($touchedCompanies)) {
+                syncCompanyMonitorStudents($pdo, $touchedCompanies);
+            }
+        }
+
         $photo = array_key_exists('photo', $input) 
             ? $input['photo'] 
             : (array_key_exists('avatar', $input) ? $input['avatar'] : null);
@@ -1964,6 +1982,10 @@ try {
                 $existing['email'],
                 $existing['full_name']
             ]);
+
+            if ($company !== '' && !in_array(strtolower($company), ['not assigned', 'unassigned', 'none', 'null'], true) && function_exists('syncCompanyMonitorStudents')) {
+                syncCompanyMonitorStudents($pdo, [$company]);
+            }
         }
 
         logAudit($pdo, $actor['username'], $actor['userId'], 'Edit Account - ' . $fullName, 'user', $id);

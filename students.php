@@ -236,7 +236,21 @@ try {
                     NULLIF(u.email, ""),
                     ""
                 ) AS email,
-                u.username AS portal_username,
+                COALESCE(
+                    NULLIF(u.username, ""),
+                    (SELECT u2.username FROM users u2
+                     WHERE u2.role = "student"
+                       AND ((sp.email IS NOT NULL AND sp.email != "" AND LOWER(TRIM(u2.email)) = LOWER(TRIM(sp.email)))
+                            OR LOWER(TRIM(u2.full_name)) = LOWER(TRIM(sp.full_name)))
+                     ORDER BY u2.id DESC LIMIT 1)
+                ) AS portal_username,
+                COALESCE(sp.user_id, (
+                    SELECT u3.id FROM users u3
+                    WHERE u3.role = "student"
+                      AND ((sp.email IS NOT NULL AND sp.email != "" AND LOWER(TRIM(u3.email)) = LOWER(TRIM(sp.email)))
+                           OR LOWER(TRIM(u3.full_name)) = LOWER(TRIM(sp.full_name)))
+                    ORDER BY u3.id DESC LIMIT 1
+                )) AS user_id,
                 COALESCE(NULLIF(sp.supervisor_name, ""), NULLIF(sup_u.full_name, ""), pt.contact_person) AS supervisor_name,
                 COALESCE(NULLIF(sp.supervisor_username, ""), sup_u.username) AS supervisor_username,
                 COALESCE(NULLIF(sp.monitor_name, ""), mon_u.full_name) AS monitor_name,
@@ -351,30 +365,38 @@ try {
                 jsonError('Not authorized to view this roster.', 403);
             }
 
-            $teacherSection = '';
-            $teacherTrack = '';
-            if ($teacherId > 0) {
-                $tQuery = $pdo->prepare('SELECT section_assignment, track FROM users WHERE id = ? LIMIT 1');
-                $tQuery->execute([$teacherId]);
-                $tInfo = $tQuery->fetch(PDO::FETCH_ASSOC);
-                if ($tInfo) {
-                    $teacherSection = trim($tInfo['section_assignment'] ?? '');
-                    $teacherTrack = trim($tInfo['track'] ?? '');
-                }
-            } elseif ($teacherUser !== '') {
-                $tQuery = $pdo->prepare('SELECT section_assignment, track FROM users WHERE username = ? LIMIT 1');
-                $tQuery->execute([$teacherUser]);
-                $tInfo = $tQuery->fetch(PDO::FETCH_ASSOC);
-                if ($tInfo) {
-                    $teacherSection = trim($tInfo['section_assignment'] ?? '');
-                    $teacherTrack = trim($tInfo['track'] ?? '');
-                }
+            $targetTeacherCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser, $sessionUser);
+            if ($targetTeacherCtx['id'] <= 0 && $teacherId <= 0 && $teacherUser === '' && $teacherName === '') {
+                $targetTeacherCtx['id'] = (int)($sessionUser['id'] ?? 0);
+                $targetTeacherCtx['username'] = trim((string)($sessionUser['username'] ?? ''));
+            }
+            $teacherSection = $targetTeacherCtx['section'];
+            $teacherTrack = $targetTeacherCtx['track'];
+            $isStrictMonitorRole = $targetTeacherCtx['isMonitor'] || in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true);
+            $requestedScope = strtolower(trim((string)($_GET['scope'] ?? ($_GET['view'] ?? ''))));
+
+            if ($isStrictMonitorRole) {
+                [$monScopeSql, $monScopeParams] = buildStudentMonitorScopeSql('sp', $targetTeacherCtx);
+                $stmt = $pdo->prepare($enrichedSelect . "
+                    WHERE {$monScopeSql}
+                    AND (sp.full_name != ? OR ? = \"\")
+                    GROUP BY sp.id
+                    ORDER BY sp.full_name ASC
+                ");
+                $execParams = array_merge($monScopeParams, [$teacherName, $teacherName]);
+                $stmt->execute($execParams);
+                $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
             }
 
-            $isStrictMonitorRole = in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true);
-            $sectionMatchSql = $isStrictMonitorRole
-                ? '0 = 1'
-                : '(? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
+            $sectionMatchSql = '(? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
+
+            $monitoringScopeExtraSql = '';
+            $monitoringScopeExtraParams = [];
+            if ($requestedScope === 'monitoring') {
+                [$advMonSql, $monitoringScopeExtraParams] = buildMonitoringTabAdviserFilterSql('sp', $targetTeacherCtx);
+                $monitoringScopeExtraSql = " AND {$advMonSql}";
+            }
 
             $stmt = $pdo->prepare($enrichedSelect . "
                 WHERE (
@@ -386,6 +408,7 @@ try {
                     OR (? != \"\" AND LOWER(TRIM(COALESCE(sp.monitor_name, \"\"))) LIKE LOWER(TRIM(?)))
                     OR {$sectionMatchSql}
                 )
+                {$monitoringScopeExtraSql}
                 AND (sp.full_name != ? OR ? = \"\")
                 GROUP BY sp.id
                 ORDER BY sp.full_name ASC
@@ -400,12 +423,14 @@ try {
                 $teacherUser,
                 $teacherUser,
                 $teacherName,
-                "%{$teacherName}%"
+                "%{$teacherName}%",
+                $teacherSection,
+                $teacherSection,
+                $teacherTrack,
+                $teacherTrack,
+                $teacherTrack
             ];
-            if (!$isStrictMonitorRole) {
-                array_push($execParams, $teacherSection, $teacherSection, $teacherTrack, $teacherTrack, $teacherTrack);
-            }
-            array_push($execParams, $teacherName, $teacherName);
+            $execParams = array_merge($execParams, $monitoringScopeExtraParams, [$teacherName, $teacherName]);
             $stmt->execute($execParams);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
             jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));

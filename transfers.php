@@ -165,8 +165,58 @@ jsonSuccess([
                 }
             }
 
-            $updStudent = $pdo->prepare('UPDATE student_profiles SET company_assignment = ? WHERE full_name = ? OR email LIKE ?');
-            $updStudent->execute([$newCompany, $studentName, "%{$username}%"]);
+            $newMonitor = null;
+            if (function_exists('findActiveCompanyMonitors')) {
+                $companyMonitors = findActiveCompanyMonitors($pdo, $newCompany);
+                if (!empty($companyMonitors)) {
+                    $newMonitor = $companyMonitors[0];
+                }
+            }
+
+            if ($newMonitor) {
+                $updStudent = $pdo->prepare('
+                    UPDATE student_profiles
+                    SET company_assignment = ?,
+                        monitor_id = ?,
+                        monitor_username = ?,
+                        monitor_name = ?,
+                        supervisor_id = NULL,
+                        supervisor_username = NULL,
+                        supervisor_name = NULL
+                    WHERE full_name = ? OR email LIKE ?
+                ');
+                $updStudent->execute([
+                    $newCompany,
+                    !empty($newMonitor['id']) ? (int)$newMonitor['id'] : null,
+                    $newMonitor['username'] ?? null,
+                    $newMonitor['name'] ?? null,
+                    $studentName,
+                    "%{$username}%"
+                ]);
+                $updSa = $pdo->prepare("UPDATE student_assignments SET partner_name = ?, monitor_id = ?, monitor_username = ?, supervisor_id = NULL, supervisor_username = NULL, supervisor_name = NULL WHERE student_id IN (SELECT id FROM student_profiles WHERE full_name = ? OR email LIKE ?) AND COALESCE(status, 'assigned') != 'withdrawn'");
+                $updSa->execute([
+                    $newCompany,
+                    !empty($newMonitor['id']) ? (int)$newMonitor['id'] : null,
+                    $newMonitor['username'] ?? null,
+                    $studentName,
+                    "%{$username}%"
+                ]);
+            } else {
+                $updStudent = $pdo->prepare('
+                    UPDATE student_profiles
+                    SET company_assignment = ?,
+                        monitor_id = NULL,
+                        monitor_username = NULL,
+                        monitor_name = NULL,
+                        supervisor_id = NULL,
+                        supervisor_username = NULL,
+                        supervisor_name = NULL
+                    WHERE full_name = ? OR email LIKE ?
+                ');
+                $updStudent->execute([$newCompany, $studentName, "%{$username}%"]);
+                $updSa = $pdo->prepare("UPDATE student_assignments SET partner_name = ?, monitor_id = NULL, monitor_username = NULL, supervisor_id = NULL, supervisor_username = NULL, supervisor_name = NULL WHERE student_id IN (SELECT id FROM student_profiles WHERE full_name = ? OR email LIKE ?) AND COALESCE(status, 'assigned') != 'withdrawn'");
+                $updSa->execute([$newCompany, $studentName, "%{$username}%"]);
+            }
         }
 
         $upd = $pdo->prepare('UPDATE company_transfers SET status = ?, remarks = ? WHERE id = ?');

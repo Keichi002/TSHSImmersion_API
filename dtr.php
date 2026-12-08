@@ -264,64 +264,71 @@ try {
         }
 
         if ($teacherId > 0 || $teacherUser !== '') {
-            $tRole = '';
-            $tSection = '';
-            $tTrack = '';
-            try {
-                if ($teacherId > 0) {
-                    $tq = $pdo->prepare('SELECT role, section_assignment, track FROM users WHERE id = ? LIMIT 1');
-                    $tq->execute([$teacherId]);
-                } else {
-                    $tq = $pdo->prepare('SELECT role, section_assignment, track FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
-                    $tq->execute([$teacherUser]);
-                }
-                if ($ti = $tq->fetch(PDO::FETCH_ASSOC)) {
-                    $tRole = strtolower(trim((string)($ti['role'] ?? '')));
-                    $tSection = trim((string)($ti['section_assignment'] ?? ''));
-                    $tTrack = trim((string)($ti['track'] ?? ''));
-                }
-            } catch (Throwable $e) {}
+            $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser);
+            $tSection = $tCtx['section'];
+            $tTrack = $tCtx['track'];
+            $isMonitorDtrActor = $tCtx['isMonitor'];
 
-            $isMonitorDtrActor = in_array($tRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true);
-            $sectionCondSql = $isMonitorDtrActor
-                ? '0 = 1'
-                : '(? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
+            if ($isMonitorDtrActor) {
+                [$spAssignCond, $spAssignParams] = buildStudentMonitorScopeSql('student_profiles', $tCtx);
+                $conditions[] = "(
+                    dtr_records.student_id IN (
+                        SELECT id FROM student_profiles WHERE {$spAssignCond}
+                    )
+                    OR dtr_records.student_id IN (
+                        SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spAssignCond})
+                    )
+                    OR dtr_records.username IN (SELECT email FROM student_profiles WHERE {$spAssignCond})
+                    OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spAssignCond})))
+                    OR LOWER(TRIM(COALESCE(dtr_records.student_name, \"\"))) IN (
+                        SELECT LOWER(TRIM(COALESCE(full_name, \"\"))) FROM student_profiles WHERE {$spAssignCond}
+                    )
+                )";
+                $params = array_merge(
+                    $params,
+                    $spAssignParams,
+                    $spAssignParams,
+                    $spAssignParams,
+                    $spAssignParams,
+                    $spAssignParams
+                );
+            } else {
+                $sectionCondSql = '(? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
 
-            $spAssignCond = '
-                (teacher_id = ? AND ? > 0)
-                OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                OR (monitor_id = ? AND ? > 0)
-                OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?)))
-                OR ' . $sectionCondSql;
+                $spAssignCond = '
+                    (teacher_id = ? AND ? > 0)
+                    OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
+                    OR (monitor_id = ? AND ? > 0)
+                    OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?)))
+                    OR ' . $sectionCondSql;
 
-            $spAssignParams = $isMonitorDtrActor
-                ? [$teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser]
-                : [$teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack];
+                $spAssignParams = [$teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack];
 
-            $conditions[] = "(
-                dtr_records.teacher_id = ? 
-                OR (dtr_records.teacher_username IS NOT NULL AND dtr_records.teacher_username != \"\" AND LOWER(TRIM(dtr_records.teacher_username)) = LOWER(TRIM(?)))
-                OR dtr_records.student_id IN (
-                    SELECT id FROM student_profiles WHERE {$spAssignCond}
-                )
-                OR dtr_records.student_id IN (
-                    SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spAssignCond})
-                )
-                OR dtr_records.username IN (SELECT email FROM student_profiles WHERE {$spAssignCond})
-                OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spAssignCond})))
-                OR LOWER(TRIM(COALESCE(dtr_records.student_name, \"\"))) IN (
-                    SELECT LOWER(TRIM(COALESCE(full_name, \"\"))) FROM student_profiles WHERE {$spAssignCond}
-                )
-            )";
-            $params = array_merge(
-                $params,
-                [$teacherId, $teacherUser],
-                $spAssignParams,
-                $spAssignParams,
-                $spAssignParams,
-                $spAssignParams,
-                $spAssignParams
-            );
+                $conditions[] = "(
+                    dtr_records.teacher_id = ? 
+                    OR (dtr_records.teacher_username IS NOT NULL AND dtr_records.teacher_username != \"\" AND LOWER(TRIM(dtr_records.teacher_username)) = LOWER(TRIM(?)))
+                    OR dtr_records.student_id IN (
+                        SELECT id FROM student_profiles WHERE {$spAssignCond}
+                    )
+                    OR dtr_records.student_id IN (
+                        SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spAssignCond})
+                    )
+                    OR dtr_records.username IN (SELECT email FROM student_profiles WHERE {$spAssignCond})
+                    OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spAssignCond})))
+                    OR LOWER(TRIM(COALESCE(dtr_records.student_name, \"\"))) IN (
+                        SELECT LOWER(TRIM(COALESCE(full_name, \"\"))) FROM student_profiles WHERE {$spAssignCond}
+                    )
+                )";
+                $params = array_merge(
+                    $params,
+                    [$teacherId, $teacherUser],
+                    $spAssignParams,
+                    $spAssignParams,
+                    $spAssignParams,
+                    $spAssignParams,
+                    $spAssignParams
+                );
+            }
         }
 
         $supervisorId = isset($_GET['supervisor_id']) ? (int)$_GET['supervisor_id'] : (isset($_GET['supervisorId']) ? (int)$_GET['supervisorId'] : 0);

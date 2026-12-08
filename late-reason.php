@@ -109,15 +109,29 @@ try {
         }
 
         if ($teacherId > 0 || $teacherUser !== '') {
-            $stmt = $pdo->prepare("
-                SELECT ltr.*, sp.full_name as student_name, sp.section, sp.strand
-                FROM late_time_in_reasons ltr
-                INNER JOIN student_profiles sp ON sp.id = ltr.student_id
-                WHERE (sp.teacher_id = ? OR sp.teacher_username = ?)
-                ORDER BY ltr.shift_date DESC, ltr.created_at DESC
-                LIMIT 100
-            ");
-            $stmt->execute([$teacherId, $teacherUser]);
+            $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser, $sessionUser);
+            if ($tCtx['isMonitor']) {
+                [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $tCtx);
+                $stmt = $pdo->prepare("
+                    SELECT ltr.*, sp.full_name as student_name, sp.section, sp.strand
+                    FROM late_time_in_reasons ltr
+                    INNER JOIN student_profiles sp ON sp.id = ltr.student_id
+                    WHERE {$monSql}
+                    ORDER BY ltr.shift_date DESC, ltr.created_at DESC
+                    LIMIT 100
+                ");
+                $stmt->execute($monParams);
+            } else {
+                $stmt = $pdo->prepare("
+                    SELECT ltr.*, sp.full_name as student_name, sp.section, sp.strand
+                    FROM late_time_in_reasons ltr
+                    INNER JOIN student_profiles sp ON sp.id = ltr.student_id
+                    WHERE (sp.teacher_id = ? OR sp.teacher_username = ? OR sp.monitor_id = ? OR LOWER(TRIM(COALESCE(sp.monitor_username, ''))) = LOWER(TRIM(?)))
+                    ORDER BY ltr.shift_date DESC, ltr.created_at DESC
+                    LIMIT 100
+                ");
+                $stmt->execute([$teacherId, $teacherUser, $teacherId, $teacherUser]);
+            }
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
             jsonSuccess($rows);
         }
