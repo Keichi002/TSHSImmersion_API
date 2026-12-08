@@ -182,6 +182,14 @@ try {
             jsonError('Unauthorized: Only teachers or admins can trigger absence detection.', 403);
         }
 
+        if (empty($input['manual'])) {
+            jsonSuccess([
+                'detected' => 0,
+                'message' => 'Automatic absence detection is disabled. Run Absence Check manually to audit attendance.',
+                'studentNames' => []
+            ]);
+        }
+
         $settStmt = $pdo->query("SELECT shift_start_time, late_threshold_minutes, workdays FROM system_settings ORDER BY id ASC LIMIT 1");
         $settings = $settStmt->fetch(PDO::FETCH_ASSOC) ?: [
             'shift_start_time' => '08:00:00',
@@ -210,7 +218,10 @@ try {
         $query = "SELECT sp.id, sp.full_name, sp.lrn, sp.section, sp.company_assignment, sp.teacher_username, u.username, u.id as user_id
                   FROM student_profiles sp
                   LEFT JOIN users u ON u.id = sp.user_id
-                  WHERE sp.status = 'active'";
+                  WHERE sp.status = 'active'
+                    AND sp.company_assignment IS NOT NULL
+                    AND TRIM(sp.company_assignment) != ''
+                    AND LOWER(TRIM(sp.company_assignment)) NOT IN ('not assigned', 'unassigned')";
         $params = [];
 
         if ($actorRole === 'teacher' && !empty($sessionUser['username'])) {
@@ -230,7 +241,7 @@ try {
         $dtrInsertStmt = $pdo->prepare("
             INSERT INTO dtr_records 
             (student_name, username, lrn, section, company_name, shift_date, status, hours_rendered, verification_status, remarks, verification_method)
-            VALUES (?, ?, ?, ?, ?, ?, 'Absent', 0.00, 'Pending', 'Auto-detected: No time-in recorded past scheduled threshold', 'system')
+            VALUES (?, ?, ?, ?, ?, ?, 'Absent', 0.00, 'Pending', 'Marked absent via manual coordinator absence check', 'teacher')
         ");
 
         foreach ($activeStudents as $student) {
