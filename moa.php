@@ -20,7 +20,8 @@ define('MOA_ALLOWED_EXT',    serialize(['pdf', 'jpg', 'jpeg', 'png', 'gif', 'web
 
 function mapMoaSubmissionRow(array $row): array
 {
-    $hasFile = !empty($row['file_path']) && !empty($row['file_name']);
+    $hasFile = !empty($row['file_path']);
+    $fallbackName = $hasFile ? basename((string) $row['file_path']) : null;
     return [
         'id'                 => (int) $row['id'],
         'partnerId'          => (int) $row['partner_id'],
@@ -31,7 +32,7 @@ function mapMoaSubmissionRow(array $row): array
         'senderRole'         => $row['sender_role'],
         'title'              => $row['title'],
         'notes'              => $row['notes'] ?? null,
-        'fileName'           => $row['file_name'] ?? null,
+        'fileName'           => $row['file_name'] ?: $fallbackName,
         'fileType'           => $row['file_type'] ?? null,
         'fileSize'           => isset($row['file_size']) ? (int) $row['file_size'] : 0,
         'fileUrl'            => $hasFile ? ('api/moa.php?action=download&submission_id=' . (int) $row['id']) : null,
@@ -49,10 +50,11 @@ function mapMoaSubmissionRow(array $row): array
 function handleMoaFileUpload(): ?array
 {
     $fileKey = null;
-    if (!empty($_FILES['moa_file']) && $_FILES['moa_file']['error'] !== UPLOAD_ERR_NO_FILE) {
-        $fileKey = 'moa_file';
-    } elseif (!empty($_FILES['file']) && $_FILES['file']['error'] !== UPLOAD_ERR_NO_FILE) {
-        $fileKey = 'file';
+    foreach (['moa_file', 'file', 'contract', 'document'] as $cand) {
+        if (!empty($_FILES[$cand]) && $_FILES[$cand]['error'] !== UPLOAD_ERR_NO_FILE) {
+            $fileKey = $cand;
+            break;
+        }
     }
     if ($fileKey === null) {
         return null;
@@ -137,6 +139,17 @@ function resolveMoaUserRecord(PDO $pdo, array $sessionUser): ?array
         $stmt->execute([$uname]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row) return $row;
+    }
+    if (strtolower(trim((string) ($sessionUser['role'] ?? ''))) === 'admin') {
+        return [
+            'id' => $uid > 0 ? $uid : 1,
+            'username' => ($uname !== '' && strtolower($uname) !== 'guest') ? $uname : 'admin',
+            'full_name' => trim((string) ($sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? 'Administrator'))),
+            'role' => 'admin',
+            'sub_role' => '',
+            'company_assignment' => '',
+            'status' => 'active',
+        ];
     }
     return null;
 }
@@ -327,28 +340,25 @@ try {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     ");
 
-    if ($method === 'GET' && $action === 'download') {
-        $sessionUser = requireAuth(['admin', 'teacher', 'monitor', 'adviser', 'coordinator', 'supervisor']);
-        $userRow = resolveMoaUserRecord($pdo, $sessionUser);
-        if (!$userRow) {
-            jsonError('Authenticated user not found.', 401);
-        }
+function resolveMoaDocumentTarget(PDO $pdo, array $userRow, int $subId, int $partnerId): array
+{
+    $dbRole = strtolower(trim((string) ($userRow['role'] ?? '')));
+    $dbSubRole = strtolower(trim((string) ($userRow['sub_role'] ?? '')));
+    $isMonitor = ($dbRole === 'monitor' || $dbSubRole === 'monitor');
 
-        $subId = isset($_GET['submission_id']) ? (int) $_GET['submission_id'] : (isset($_GET['id']) ? (int) $_GET['id'] : 0);
-        if ($subId <= 0) {
-            jsonError('Invalid MOA submission ID.', 400);
-        }
+    $rawPath = '';
+    $fileName = '';
+    $fileType = '';
+    $fileSize = 0;
+    $fileUrl = '';
 
+    if ($subId > 0) {
         $stmt = $pdo->prepare('SELECT * FROM moa_submissions WHERE id = ? LIMIT 1');
         $stmt->execute([$subId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$row || empty($row['file_path'])) {
             jsonError('MOA document file not found.', 404);
         }
-
-        $dbRole = strtolower(trim((string) ($userRow['role'] ?? '')));
-        $dbSubRole = strtolower(trim((string) ($userRow['sub_role'] ?? '')));
-        $isMonitor = ($dbRole === 'monitor' || $dbSubRole === 'monitor');
 
         if ($dbRole === 'supervisor') {
             $supCompany = strtolower(trim((string) ($userRow['company_assignment'] ?? '')));
@@ -365,16 +375,76 @@ try {
             }
         }
 
-        $fullPath = MOA_UPLOAD_DIR . basename((string) $row['file_path']);
-        if (!is_file($fullPath)) {
-            jsonError('MOA file is missing on server.', 404);
+        $rawPath = (string) $row['file_path'];
+        $fileName = (string) ($row['file_name'] ?: basename($rawPath));
+        $fileType = (string) ($row['file_type'] ?? '');
+        $fileSize = (int) ($row['file_size'] ?? 0);
+        $fileUrl = 'api/moa.php?action=download&submission_id=' . $subId;
+    } elseif ($partnerId > 0) {
+        $stmt = $pdo->prepare('SELECT id, company_name, moa_file_name, moa_file_type, moa_file_size, moa_file_path FROM partners WHERE id = ? LIMIT 1');
+        $stmt->execute([$partnerId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row || empty($row['moa_file_path'])) {
+            jsonError('MOA document file not found.', 404);
         }
 
-        $mime = $row['file_type'] ?: 'application/octet-stream';
-        header('Content-Type: ' . $mime);
-        header('Content-Disposition: inline; filename="' . basename((string) ($row['file_name'] ?: 'moa_document')) . '"');
-        header('Content-Length: ' . filesize($fullPath));
-        readfile($fullPath);
+        if ($dbRole === 'supervisor') {
+            $supCompany = strtolower(trim((string) ($userRow['company_assignment'] ?? '')));
+            if ($supCompany === '' || $supCompany !== strtolower(trim((string) $row['company_name']))) {
+                jsonError('Access denied: You can only view MOA files for your assigned company.', 403);
+            }
+        } elseif ($isMonitor) {
+            $assigned = resolveMonitorAssignedCompanies($pdo, $userRow);
+            $assignedIds = array_map(fn($p) => (int) $p['id'], $assigned);
+            if (!in_array((int) $row['id'], $assignedIds, true)) {
+                jsonError('Access denied: This MOA does not belong to your assigned company.', 403);
+            }
+        }
+
+        $rawPath = (string) $row['moa_file_path'];
+        $fileName = (string) ($row['moa_file_name'] ?: basename($rawPath));
+        $fileType = (string) ($row['moa_file_type'] ?? '');
+        $fileSize = (int) ($row['moa_file_size'] ?? 0);
+        $fileUrl = 'api/moa.php?action=download&partner_id=' . $partnerId;
+    } else {
+        jsonError('Invalid MOA document reference.', 400);
+    }
+
+    $fullPath = MOA_UPLOAD_DIR . basename($rawPath);
+    if (!is_file($fullPath)) {
+        $resolvedFallback = function_exists('resolveStoredUploadPath') ? resolveStoredUploadPath($rawPath) : null;
+        if ($resolvedFallback && is_file($resolvedFallback)) {
+            $fullPath = $resolvedFallback;
+        }
+    }
+    if (!is_file($fullPath)) {
+        jsonError('MOA file is missing on server.', 404);
+    }
+
+    return [
+        'fullPath' => $fullPath,
+        'fileName' => $fileName ?: basename($fullPath),
+        'fileType' => $fileType ?: 'application/octet-stream',
+        'fileSize' => $fileSize > 0 ? $fileSize : (int) filesize($fullPath),
+        'fileUrl'  => $fileUrl,
+    ];
+}
+
+    if ($method === 'GET' && $action === 'download') {
+        $sessionUser = requireAuth(['admin', 'teacher', 'monitor', 'adviser', 'coordinator', 'supervisor']);
+        $userRow = resolveMoaUserRecord($pdo, $sessionUser);
+        if (!$userRow) {
+            jsonError('Authenticated user not found.', 401);
+        }
+
+        $subId = isset($_GET['submission_id']) ? (int) $_GET['submission_id'] : (isset($_GET['id']) ? (int) $_GET['id'] : 0);
+        $partnerId = isset($_GET['partner_id']) ? (int) $_GET['partner_id'] : 0;
+        $target = resolveMoaDocumentTarget($pdo, $userRow, $subId, $partnerId);
+
+        header('Content-Type: ' . $target['fileType']);
+        header('Content-Disposition: inline; filename="' . basename($target['fileName']) . '"');
+        header('Content-Length: ' . $target['fileSize']);
+        readfile($target['fullPath']);
         exit;
     }
 
@@ -386,44 +456,14 @@ try {
         }
 
         $subId = isset($_GET['submission_id']) ? (int) $_GET['submission_id'] : (isset($_GET['id']) ? (int) $_GET['id'] : 0);
-        if ($subId <= 0) {
-            jsonError('Invalid MOA submission ID.', 400);
-        }
+        $partnerId = isset($_GET['partner_id']) ? (int) $_GET['partner_id'] : 0;
+        $target = resolveMoaDocumentTarget($pdo, $userRow, $subId, $partnerId);
 
-        $stmt = $pdo->prepare('SELECT * FROM moa_submissions WHERE id = ? LIMIT 1');
-        $stmt->execute([$subId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!$row || empty($row['file_path'])) {
-            jsonError('MOA document file not found.', 404);
-        }
-
-        $dbRole = strtolower(trim((string) ($userRow['role'] ?? '')));
-        $dbSubRole = strtolower(trim((string) ($userRow['sub_role'] ?? '')));
-        $isMonitor = ($dbRole === 'monitor' || $dbSubRole === 'monitor');
-
-        if ($dbRole === 'supervisor') {
-            $supCompany = strtolower(trim((string) ($userRow['company_assignment'] ?? '')));
-            if ($supCompany === '' || $supCompany !== strtolower(trim((string) $row['company_name']))) {
-                jsonError('Access denied: You can only view MOA files for your assigned company.', 403);
-            }
-        } elseif ($isMonitor) {
-            $assigned = resolveMonitorAssignedCompanies($pdo, $userRow);
-            $assignedIds = array_map(fn($p) => (int) $p['id'], $assigned);
-            $isSender = ((int) $row['sender_id'] === (int) $userRow['id'])
-                || (strtolower(trim((string) $row['sender_username'])) === strtolower(trim((string) $userRow['username'])));
-            if (!$isSender && !in_array((int) $row['partner_id'], $assignedIds, true)) {
-                jsonError('Access denied: This MOA does not belong to your assigned company.', 403);
-            }
-        }
-
-        $fullPath = MOA_UPLOAD_DIR . basename((string) $row['file_path']);
-        if (!is_file($fullPath)) {
-            jsonError('MOA file is missing on server.', 404);
-        }
-
-        $fileName = (string) ($row['file_name'] ?: basename($fullPath));
+        $fullPath = $target['fullPath'];
+        $fileName = $target['fileName'];
         $ext = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
-        $fileUrl = 'api/moa.php?action=download&submission_id=' . (int) $row['id'];
+        $fileUrl = $target['fileUrl'];
+        $row = ['file_type' => $target['fileType'], 'file_size' => $target['fileSize']];
 
         if (in_array($ext, ['jpg', 'jpeg', 'png', 'gif', 'webp'], true)) {
             jsonSuccess([
@@ -942,6 +982,67 @@ try {
             'notifiedSender'      => $notifiedSender,
             'partnerMoaActivated' => $partnerActivated,
         ]);
+    }
+
+    if ($method === 'POST' && $action === 'upload_partner_moa') {
+        $sessionUser = requireAuth(['admin']);
+        $userRow = resolveMoaUserRecord($pdo, $sessionUser);
+        $input = str_contains($_SERVER['CONTENT_TYPE'] ?? '', 'multipart/form-data') ? $_POST : getJsonInput();
+        $actor = actorFromRequest($input);
+
+        $partnerId = (int) ($input['partner_id'] ?? ($input['partnerId'] ?? ($_GET['partner_id'] ?? 0)));
+        $companyName = trim((string) ($input['company_name'] ?? ($input['companyName'] ?? '')));
+
+        $partner = null;
+        if ($partnerId > 0) {
+            $pStmt = $pdo->prepare('SELECT * FROM partners WHERE id = ? LIMIT 1');
+            $pStmt->execute([$partnerId]);
+            $partner = $pStmt->fetch(PDO::FETCH_ASSOC);
+        } elseif ($companyName !== '') {
+            $pStmt = $pdo->prepare('SELECT * FROM partners WHERE LOWER(TRIM(company_name)) = LOWER(TRIM(?)) LIMIT 1');
+            $pStmt->execute([$companyName]);
+            $partner = $pStmt->fetch(PDO::FETCH_ASSOC);
+        }
+        if (!$partner) {
+            jsonError('Partner company not found.', 404);
+        }
+
+        $uploadedFile = handleMoaFileUpload();
+        if (!$uploadedFile) {
+            jsonError('Please attach an MOA contract file (PDF, DOC, DOCX, XLSX, or Image).', 422);
+        }
+
+        $oldPath = trim((string) ($partner['moa_file_path'] ?? ''));
+        if ($oldPath !== '') {
+            $oldFull = MOA_UPLOAD_DIR . basename($oldPath);
+            if (is_file($oldFull)) {
+                @unlink($oldFull);
+            }
+        }
+
+        $upd = $pdo->prepare('UPDATE partners SET moa_file_name = ?, moa_file_type = ?, moa_file_size = ?, moa_file_path = ? WHERE id = ?');
+        $upd->execute([
+            $uploadedFile['file_name'],
+            $uploadedFile['file_type'],
+            $uploadedFile['file_size'],
+            $uploadedFile['file_path'],
+            (int) $partner['id'],
+        ]);
+
+        logAudit(
+            $pdo,
+            $userRow['username'] ?? ($actor['username'] ?? 'admin'),
+            (int) ($userRow['id'] ?? ($actor['userId'] ?? 1)),
+            'Upload Partner MOA Contract',
+            'partner',
+            (int) $partner['id'],
+            'success',
+            "Uploaded MOA file '{$uploadedFile['file_name']}' for {$partner['company_name']}"
+        );
+
+        $getP = $pdo->prepare('SELECT * FROM partners WHERE id = ? LIMIT 1');
+        $getP->execute([(int) $partner['id']]);
+        jsonSuccess(['partner' => mapPartnerRow($getP->fetch(PDO::FETCH_ASSOC))]);
     }
 
     if ($method === 'POST') {

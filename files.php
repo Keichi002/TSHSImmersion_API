@@ -477,11 +477,30 @@ try {
         $id = (int) $pdo->lastInsertId();
         logAudit($pdo, $userId, $studentId, 'Upload Document - ' . $documentName, 'file', $id, 'success', "Uploaded file: {$upload['name']} (v{$version})");
 
-        if ($teacherUsername) {
+        $teacherNotifUsername = $teacherUsername;
+        $teacherNotifRole = 'teacher';
+        if ($teacherId || $teacherUsername) {
+            $tRoleStmt = $pdo->prepare("SELECT username, role, sub_role FROM users WHERE (? IS NOT NULL AND id = ?) OR (? IS NOT NULL AND LOWER(TRIM(username)) = LOWER(TRIM(?))) LIMIT 1");
+            $tRoleStmt->execute([$teacherId, $teacherId, $teacherUsername, $teacherUsername]);
+            $tUserRow = $tRoleStmt->fetch(PDO::FETCH_ASSOC);
+            if ($tUserRow) {
+                $resolvedRole = strtolower(trim((string)($tUserRow['role'] ?? '')));
+                $resolvedSub = strtolower(trim((string)($tUserRow['sub_role'] ?? '')));
+                if ($resolvedRole === 'supervisor') {
+                    // Supervisors must never receive student document submission notifications
+                    $teacherNotifUsername = null;
+                } else {
+                    $teacherNotifUsername = $tUserRow['username'] ?: $teacherUsername;
+                    $teacherNotifRole = ($resolvedRole === 'monitor' || $resolvedSub === 'monitor') ? 'monitor' : 'teacher';
+                }
+            }
+        }
+
+        if ($teacherNotifUsername) {
             createNotification(
                 $pdo,
-                $teacherUsername,
-                'teacher',
+                $teacherNotifUsername,
+                $teacherNotifRole,
                 'document_submitted',
                 'New document submitted',
                 "{$studentName} submitted {$documentName} (v{$version}) for review.",

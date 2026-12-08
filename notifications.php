@@ -49,6 +49,19 @@ try {
             $conditions[] = "is_read = 0";
         }
 
+        if ($role === 'admin') {
+            $conditions[] = "NOT (LOWER(TRIM(COALESCE(type, ''))) = 'announcement' AND related_id IN (SELECT id FROM announcements WHERE LOWER(TRIM(COALESCE(author_role, ''))) IN ('teacher', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor', 'adviser', 'monitor', 'coordinator')))";
+        }
+
+        if ($role === 'supervisor') {
+            $conditions[] = "LOWER(TRIM(COALESCE(type, ''))) NOT IN ('document_submitted', 'student_info_sheet_submitted', 'portfolio_activity_submitted', 'reflection_submitted', 'requirement_submitted', 'file_submitted', 'file_uploaded')";
+            $conditions[] = "LOWER(COALESCE(title, '')) NOT LIKE '%information sheet%'";
+            $conditions[] = "LOWER(COALESCE(title, '')) NOT LIKE '%document submitted%'";
+            $conditions[] = "LOWER(COALESCE(title, '')) NOT LIKE '%submitted%document%'";
+            $conditions[] = "LOWER(COALESCE(title, '')) NOT LIKE '%reflection submitted%'";
+            $conditions[] = "LOWER(COALESCE(title, '')) NOT LIKE '%portfolio activity%'";
+        }
+
         $whereClause = !empty($conditions) ? 'WHERE ' . implode(' AND ', $conditions) : '';
 
         $stmt = $pdo->prepare("SELECT * FROM notifications {$whereClause} ORDER BY created_at DESC, id DESC LIMIT {$limit}");
@@ -146,6 +159,24 @@ try {
             $r = strtolower(trim((string)($targetUser['role'] ?? '')));
             $sr = strtolower(trim((string)($targetUser['sub_role'] ?? '')));
             $role = ($r === 'monitor' || $sr === 'monitor') ? 'monitor' : $r;
+        }
+
+        $docNotifTypes = [
+            'document_submitted',
+            'student_info_sheet_submitted',
+            'portfolio_activity_submitted',
+            'reflection_submitted',
+            'requirement_submitted',
+            'file_submitted',
+            'file_uploaded',
+        ];
+        if (strtolower(trim((string)$role)) === 'supervisor' && in_array(strtolower(trim($type)), $docNotifTypes, true)) {
+            echo json_encode([
+                'success' => true,
+                'skipped' => true,
+                'message' => 'Supervisors do not receive student document submission notifications.'
+            ]);
+            exit;
         }
 
         $newId = createNotification($pdo, $canonicalUsername, $role, $type, $title, $message, $relatedId);

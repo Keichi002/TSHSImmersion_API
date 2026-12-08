@@ -250,8 +250,8 @@ try {
 
         
         
-        $annWhere = (strtolower((string)($currentUser['role'] ?? '')) === 'admin')
-            ? " WHERE LOWER(COALESCE(author_role, 'admin')) NOT IN ('teacher', 'teacher_adviser', 'teacher_monitor', 'adviser', 'monitor')"
+        $annWhere = (strtolower(trim((string)($currentUser['role'] ?? ''))) === 'admin')
+            ? " WHERE LOWER(TRIM(COALESCE(author_role, 'admin'))) NOT IN ('teacher', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor', 'adviser', 'monitor', 'coordinator')"
             : '';
         $annStmt = $pdo->query("SELECT title, message as detail, status FROM announcements{$annWhere} ORDER BY created_at DESC LIMIT 4");
         $annRows = $annStmt->fetchAll(PDO::FETCH_ASSOC);

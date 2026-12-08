@@ -150,14 +150,13 @@ try {
 
         logAudit($pdo, $username, $sessionUser['id'] ?? null, 'Saved Portfolio Reflection', 'portfolio_reflections', $studentId);
 
-        // Notify Teacher and Supervisor of final reflection submission
+        // Notify assigned Teacher of portfolio reflection submission (supervisors do not receive document submission notifications)
         try {
-            $spStmt = $pdo->prepare('SELECT full_name, teacher_username, company_assignment FROM student_profiles WHERE id = ? LIMIT 1');
+            $spStmt = $pdo->prepare('SELECT full_name, teacher_username FROM student_profiles WHERE id = ? LIMIT 1');
             $spStmt->execute([$studentId]);
             $sp = $spStmt->fetch(PDO::FETCH_ASSOC);
             $stName = $sp['full_name'] ?? $username;
             $tUser = trim($sp['teacher_username'] ?? '');
-            $comp = trim($sp['company_assignment'] ?? '');
 
             if (!empty($tUser)) {
                 createNotification($pdo, $tUser, 'teacher', 'reflection_submitted', 'Reflection Submitted', "{$stName} submitted their Work Immersion Reflection essay.", $studentId);
@@ -166,20 +165,6 @@ try {
                 foreach ($tList as $ft) {
                     createNotification($pdo, $ft, 'teacher', 'reflection_submitted', 'Reflection Submitted', "{$stName} submitted their Work Immersion Reflection essay.", $studentId);
                 }
-            }
-
-            $supUsers = [];
-            if (!empty($comp)) {
-                $sStmt = $pdo->prepare("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' AND (company_assignment = ? OR company_assignment LIKE ?)");
-                $sStmt->execute([$comp, "%{$comp}%"]);
-                $supUsers = $sStmt->fetchAll(PDO::FETCH_COLUMN);
-            }
-            if (empty($supUsers)) {
-                $supList = $pdo->query("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' LIMIT 2")->fetchAll(PDO::FETCH_COLUMN);
-                $supUsers = $supList ?: [];
-            }
-            foreach ($supUsers as $sup) {
-                createNotification($pdo, $sup, 'supervisor', 'reflection_submitted', 'Intern Reflection Submitted', "Intern {$stName} submitted their Work Immersion Reflection essay.", $studentId);
             }
         } catch (Throwable $e) {}
 

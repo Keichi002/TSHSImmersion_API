@@ -225,7 +225,11 @@ function ensureSchemaColumns(PDO $pdo): void
             "ALTER TABLE student_assignments ADD COLUMN supervisor_username VARCHAR(50) NULL AFTER supervisor_id",
             "ALTER TABLE student_assignments ADD COLUMN supervisor_name VARCHAR(255) NULL AFTER supervisor_username",
             "ALTER TABLE users ADD COLUMN theme_config TEXT NULL",
-            "ALTER TABLE users MODIFY COLUMN company_assignment TEXT NULL"
+            "ALTER TABLE users MODIFY COLUMN company_assignment TEXT NULL",
+            "ALTER TABLE partners ADD COLUMN moa_file_name VARCHAR(255) NULL AFTER expiration_date",
+            "ALTER TABLE partners ADD COLUMN moa_file_type VARCHAR(100) NULL AFTER moa_file_name",
+            "ALTER TABLE partners ADD COLUMN moa_file_size INT UNSIGNED NULL DEFAULT 0 AFTER moa_file_type",
+            "ALTER TABLE partners ADD COLUMN moa_file_path VARCHAR(500) NULL AFTER moa_file_size"
         ];
         foreach ($cols as $sql) {
             try { $pdo->exec($sql); } catch (Throwable $e) {}
@@ -353,6 +357,10 @@ function mapPartnerRow(array $row): array
         'moaStatus'          => $autoMoaStatus,
         'dateSigned'         => $row['date_signed'],
         'expirationDate'     => $row['expiration_date'],
+        'moaFileName'        => $row['moa_file_name'] ?? null,
+        'moaFileType'        => $row['moa_file_type'] ?? null,
+        'moaFileSize'        => isset($row['moa_file_size']) ? (int) $row['moa_file_size'] : 0,
+        'moaFileUrl'         => !empty($row['moa_file_path']) ? ('api/moa.php?action=download&partner_id=' . (int) $row['id']) : null,
         'isActive'           => (bool) $row['is_active'],
         'createdAt'          => $row['created_at'],
         'updatedAt'          => $row['updated_at'],

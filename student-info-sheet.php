@@ -581,40 +581,6 @@ try {
                     createNotification($pdo, $fallbackTeacher, 'teacher', 'student_info_sheet_submitted', 'Student Information Sheet Submitted', "{$studentDisplayName} has submitted their complete Student Information Sheet.", $studentProfileId);
                 }
             }
-
-            // Notify assigned workplace supervisor first (by supervisor_id / supervisor_username), then by company assignment
-            $supUsers = [];
-            if ($supId > 0 || $supUsername !== '') {
-                $directSupStmt = $pdo->prepare("
-                    SELECT username FROM users
-                    WHERE role = 'supervisor' AND status = 'active'
-                      AND ((? > 0 AND id = ?) OR (? != '' AND LOWER(TRIM(username)) = LOWER(TRIM(?))))
-                ");
-                $directSupStmt->execute([$supId, $supId, $supUsername, $supUsername]);
-                $supUsers = $directSupStmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
-                if (empty($supUsers) && $supUsername !== '') {
-                    $supUsers = [$supUsername];
-                }
-            }
-
-            if (empty($supUsers) && $comp !== '' && stripos($comp, 'unassign') === false && stripos($comp, 'not assigned') === false) {
-                $supStmt = $pdo->prepare("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' AND (LOWER(TRIM(company_assignment)) = LOWER(TRIM(?)) OR company_assignment LIKE ?)");
-                $supStmt->execute([$comp, "%{$comp}%"]);
-                $supUsers = $supStmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
-            }
-
-            $supUsers = array_values(array_unique(array_filter(array_map('trim', $supUsers))));
-            foreach ($supUsers as $supUser) {
-                createNotification(
-                    $pdo,
-                    $supUser,
-                    'supervisor',
-                    'student_info_sheet_submitted',
-                    'Trainee Information Sheet Available',
-                    "Trainee {$studentDisplayName}" . (!empty($comp) ? " ({$comp})" : "") . " has submitted their Student Information Sheet.",
-                    $studentProfileId
-                );
-            }
         } catch (Throwable $e) {}
 
         $stmt = $pdo->prepare('SELECT * FROM student_information_sheets WHERE student_id = ? LIMIT 1');

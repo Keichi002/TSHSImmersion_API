@@ -153,19 +153,90 @@ try {
                 $row['portal_username'] = $authUsername;
                 $row['has_face_registered'] = (!empty($row['face_descriptor']) || (!empty($sfRow['face_descriptor']))) ? 1 : 0;
 
-                // Enrich with assigned partner company & supervisor/coordinator details for Student Profile
+                // Enrich with active placement / assigned partner company & supervisor/coordinator details for Student Profile
+                $saFallback = null;
+                try {
+                    $saStmt = $pdo->prepare('SELECT partner_id, partner_name, job_title, job_description, supervisor_id, supervisor_username, supervisor_name FROM student_assignments WHERE student_id = ? AND COALESCE(status, "assigned") IN ("assigned", "active") ORDER BY id DESC LIMIT 1');
+                    $saStmt->execute([(int)$row['id']]);
+                    $saFallback = $saStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+                    if ($saFallback) {
+                        if (empty($row['partner_id']) && !empty($saFallback['partner_id'])) {
+                            $row['partner_id'] = (int)$saFallback['partner_id'];
+                        }
+                        if (trim((string)($row['company_assignment'] ?? '')) === '' && !empty($saFallback['partner_name'])) {
+                            $row['company_assignment'] = $saFallback['partner_name'];
+                        }
+                        if (trim((string)($row['job_title'] ?? '')) === '' && !empty($saFallback['job_title'])) {
+                            $row['job_title'] = $saFallback['job_title'];
+                        }
+                        if (trim((string)($row['job_description'] ?? '')) === '' && !empty($saFallback['job_description'])) {
+                            $row['job_description'] = $saFallback['job_description'];
+                        }
+                        if (empty($row['supervisor_id']) && !empty($saFallback['supervisor_id'])) {
+                            $row['supervisor_id'] = (int)$saFallback['supervisor_id'];
+                        }
+                        if (trim((string)($row['supervisor_username'] ?? '')) === '' && !empty($saFallback['supervisor_username'])) {
+                            $row['supervisor_username'] = $saFallback['supervisor_username'];
+                        }
+                        if (trim((string)($row['supervisor_name'] ?? '')) === '' && !empty($saFallback['supervisor_name'])) {
+                            $row['supervisor_name'] = $saFallback['supervisor_name'];
+                        }
+                    }
+                } catch (Throwable $e) {}
+
                 $compName = trim((string)($row['company_assignment'] ?? ''));
-                if ($compName !== '' && !in_array(strtolower($compName), ['not assigned', 'unassigned', 'none', 'null'], true)) {
+                $ptPid = (int)($row['partner_id'] ?? 0);
+                if ($ptPid > 0 || ($compName !== '' && !in_array(strtolower($compName), ['not assigned', 'unassigned', 'none', 'null'], true))) {
                     try {
-                        $ptStmt = $pdo->prepare('SELECT name, industry_sector, address, contact_person, contact_number, email FROM partners WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1');
-                        $ptStmt->execute([$compName]);
+                        $ptStmt = $pdo->prepare('SELECT id, company_name, industry_sector, industry_type, address, contact_person, contact_position, contact_number, email FROM partners WHERE (? > 0 AND id = ?) OR (? != "" AND LOWER(TRIM(company_name)) = LOWER(TRIM(?))) LIMIT 1');
+                        $ptStmt->execute([$ptPid, $ptPid, $compName, $compName]);
                         $ptRow = $ptStmt->fetch(PDO::FETCH_ASSOC);
                         if ($ptRow) {
+                            if ($compName === '' && !empty($ptRow['company_name'])) {
+                                $row['company_assignment'] = $ptRow['company_name'];
+                                $compName = $ptRow['company_name'];
+                            }
+                            if (empty($row['partner_id']) && !empty($ptRow['id'])) {
+                                $row['partner_id'] = (int)$ptRow['id'];
+                            }
+                            $row['company_name'] = $ptRow['company_name'] ?? $compName;
                             $row['company_address'] = trim((string)($row['company_address'] ?? '')) ?: ($ptRow['address'] ?? '');
-                            $row['industry_sector'] = trim((string)($row['industry_sector'] ?? '')) ?: ($ptRow['industry_sector'] ?? '');
+                            $row['industry_sector'] = trim((string)($row['industry_sector'] ?? '')) ?: ($ptRow['industry_sector'] ?: ($ptRow['industry_type'] ?? ''));
                             $row['company_contact_person'] = trim((string)($row['company_contact_person'] ?? '')) ?: ($ptRow['contact_person'] ?? '');
+                            $row['company_contact_position'] = trim((string)($row['company_contact_position'] ?? '')) ?: ($ptRow['contact_position'] ?? '');
                             $row['company_contact'] = trim((string)($row['company_contact'] ?? '')) ?: ($ptRow['contact_number'] ?: ($ptRow['email'] ?? ''));
                             $row['company_email'] = $ptRow['email'] ?? '';
+                        }
+                    } catch (Throwable $e) {}
+                }
+
+                if (trim((string)($row['job_title'] ?? '')) === '' || trim((string)($row['job_description'] ?? '')) === '') {
+                    try {
+                        $jdStmt = $pdo->prepare('SELECT job_title, job_description FROM student_job_descriptions WHERE student_id = ? ORDER BY updated_at DESC LIMIT 1');
+                        $jdStmt->execute([(int)$row['id']]);
+                        $jdRow = $jdStmt->fetch(PDO::FETCH_ASSOC);
+                        if ($jdRow) {
+                            if (trim((string)($row['job_title'] ?? '')) === '' && !empty($jdRow['job_title'])) {
+                                $row['job_title'] = $jdRow['job_title'];
+                            }
+                            if (trim((string)($row['job_description'] ?? '')) === '' && !empty($jdRow['job_description'])) {
+                                $row['job_description'] = $jdRow['job_description'];
+                            }
+                        }
+                    } catch (Throwable $e) {}
+                }
+
+                if (empty($row['shift_start_time']) || empty($row['shift_end_time'])) {
+                    try {
+                        $settStmt = $pdo->query('SELECT shift_start_time, shift_end_time FROM system_settings ORDER BY id ASC LIMIT 1');
+                        $settRow = $settStmt ? $settStmt->fetch(PDO::FETCH_ASSOC) : null;
+                        if ($settRow) {
+                            if (empty($row['shift_start_time']) && !empty($settRow['shift_start_time'])) {
+                                $row['shift_start_time'] = $settRow['shift_start_time'];
+                            }
+                            if (empty($row['shift_end_time']) && !empty($settRow['shift_end_time'])) {
+                                $row['shift_end_time'] = $settRow['shift_end_time'];
+                            }
                         }
                     } catch (Throwable $e) {}
                 }
@@ -222,8 +293,9 @@ try {
         $enrichedSelect = '
             SELECT 
                 sp.*,
+                COALESCE(NULLIF(pt.company_name, ""), NULLIF(sp.company_assignment, "")) AS company_name,
                 pt.address AS company_address,
-                pt.industry_sector AS industry_sector,
+                COALESCE(NULLIF(pt.industry_sector, ""), pt.industry_type) AS industry_sector,
                 pt.contact_person AS company_contact_person,
                 COALESCE(NULLIF(pt.contact_number, ""), NULLIF(pt.email, "")) AS company_contact,
                 pt.email AS company_email,
@@ -280,7 +352,10 @@ try {
             LEFT JOIN users u ON (u.id = sp.user_id AND u.role = "student")
             LEFT JOIN users sup_u ON (sup_u.id = sp.supervisor_id)
             LEFT JOIN users mon_u ON (mon_u.id = sp.monitor_id)
-            LEFT JOIN partners pt ON (LOWER(TRIM(pt.name)) = LOWER(TRIM(sp.company_assignment)))
+            LEFT JOIN partners pt ON (
+                pt.id = sp.partner_id
+                OR (sp.company_assignment IS NOT NULL AND TRIM(sp.company_assignment) != "" AND LOWER(TRIM(pt.company_name)) = LOWER(TRIM(sp.company_assignment)))
+            )
             LEFT JOIN student_information_sheets sis ON (
                 sis.student_id = sp.id
                 OR LOWER(TRIM(sis.name)) = LOWER(TRIM(sp.full_name))

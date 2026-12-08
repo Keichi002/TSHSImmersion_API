@@ -119,15 +119,14 @@ try {
         return null;
     };
 
-    // Helper: Notify Teacher and Supervisor for a student
+    // Helper: Notify Teacher for a student (supervisors do not receive student document/portfolio notifications)
     $notifyTeacherAndSupervisor = function(int $studentProfileId, string $studentName, string $type, string $title, string $message, $relatedId = null) use ($pdo) {
         try {
-            $spStmt = $pdo->prepare('SELECT teacher_username, company_assignment FROM student_profiles WHERE id = ? LIMIT 1');
+            $spStmt = $pdo->prepare('SELECT teacher_username FROM student_profiles WHERE id = ? LIMIT 1');
             $spStmt->execute([$studentProfileId]);
             $sp = $spStmt->fetch(PDO::FETCH_ASSOC);
 
             $tUser = trim($sp['teacher_username'] ?? '');
-            $comp = trim($sp['company_assignment'] ?? '');
 
             if (!empty($tUser)) {
                 createNotification($pdo, $tUser, 'teacher', $type, $title, $message, $relatedId);
@@ -136,20 +135,6 @@ try {
                 foreach ($tList as $ft) {
                     createNotification($pdo, $ft, 'teacher', $type, $title, $message, $relatedId);
                 }
-            }
-
-            $supUsers = [];
-            if (!empty($comp)) {
-                $sStmt = $pdo->prepare("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' AND (company_assignment = ? OR company_assignment LIKE ?)");
-                $sStmt->execute([$comp, "%{$comp}%"]);
-                $supUsers = $sStmt->fetchAll(PDO::FETCH_COLUMN);
-            }
-            if (empty($supUsers)) {
-                $supList = $pdo->query("SELECT username FROM users WHERE role = 'supervisor' AND status = 'active' LIMIT 2")->fetchAll(PDO::FETCH_COLUMN);
-                $supUsers = $supList ?: [];
-            }
-            foreach ($supUsers as $sup) {
-                createNotification($pdo, $sup, 'supervisor', $type, $title, $message, $relatedId);
             }
         } catch (Throwable $e) {}
     };

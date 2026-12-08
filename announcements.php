@@ -45,6 +45,26 @@ function sanitizeAnnouncementImageData($raw): ?string
     return $trimmed;
 }
 
+function getTeacherAnnouncementAuthorRoles(): array
+{
+    return [
+        'teacher',
+        'teacher_adviser',
+        'teacher adviser',
+        'teacher_monitor',
+        'teacher monitor',
+        'adviser',
+        'monitor',
+        'coordinator',
+    ];
+}
+
+function isTeacherAnnouncementAuthorRole(?string $role): bool
+{
+    $norm = strtolower(trim((string) ($role ?? '')));
+    return $norm !== '' && in_array($norm, getTeacherAnnouncementAuthorRoles(), true);
+}
+
 try {
     $pdo = getConnection();
     ensureAnnouncementImageColumn($pdo);
@@ -188,8 +208,9 @@ try {
                 } catch (Throwable $e) {}
             }
 
+            $teacherRoleSqlList = "'teacher', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor', 'adviser', 'monitor', 'coordinator'";
             $adminExcludeSql = $role === 'admin'
-                ? " AND LOWER(COALESCE(a.author_role, 'admin')) NOT IN ('teacher', 'teacher_adviser', 'teacher_monitor', 'adviser', 'monitor') "
+                ? " AND LOWER(TRIM(COALESCE(a.author_role, 'admin'))) NOT IN ({$teacherRoleSqlList}) "
                 : '';
 
             $stmt = $pdo->prepare("
@@ -204,7 +225,7 @@ try {
                   AND (
                       LOWER(TRIM(ar.username)) = LOWER(?)
                       OR (
-                          LOWER(COALESCE(a.author_role, 'admin')) NOT IN ('teacher', 'teacher_adviser', 'teacher_monitor', 'adviser', 'monitor')
+                          LOWER(TRIM(COALESCE(a.author_role, 'admin'))) NOT IN ({$teacherRoleSqlList})
                           AND (
                               LOWER(a.audience) IN ('everyone', 'all')
                               OR LOWER(a.audience) LIKE ?
@@ -259,7 +280,7 @@ try {
             $conditions[] = "a.status = 'Published'";
         } else {
             if ($role === 'admin') {
-                $conditions[] = "LOWER(COALESCE(a.author_role, 'admin')) NOT IN ('teacher', 'teacher_adviser', 'teacher_monitor', 'adviser', 'monitor')";
+                $conditions[] = "LOWER(TRIM(COALESCE(a.author_role, 'admin'))) NOT IN ('teacher', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor', 'adviser', 'monitor', 'coordinator')";
             }
             if ($audience !== '') {
                 $conditions[] = 'a.audience = ?';
@@ -325,14 +346,26 @@ try {
 
         $authorId = $actor['userId'] ?? ($sessionUser['id'] ?? null);
         $authorRole = $actor['role'] ?: ($sessionUser['role'] ?? 'admin');
+        $authorSubRole = $input['subRole'] ?? ($sessionUser['sub_role'] ?? '');
         $authorName = $input['authorName'] ?? ($input['fullName'] ?? ($sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? ($actor['username'] ?: 'Work Immersion Coordinator'))));
 
-        if (!$authorId && !empty($actor['username'])) {
-            $uStmt = $pdo->prepare("SELECT id, full_name, role FROM users WHERE username = ? LIMIT 1");
+        if (!empty($actor['username'])) {
+            $uStmt = $pdo->prepare("SELECT id, full_name, role, sub_role FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1");
             $uStmt->execute([$actor['username']]);
             $uRow = $uStmt->fetch(PDO::FETCH_ASSOC);
             if ($uRow) {
-                $authorId = (int)$uRow['id'];
+                if (!$authorId) {
+                    $authorId = (int)$uRow['id'];
+                }
+                if (empty($authorRole) || strtolower(trim((string)$authorRole)) === 'admin') {
+                    // Preserve canonical role from users row unless already explicit
+                    if (!empty($uRow['role']) && isTeacherAnnouncementAuthorRole($uRow['role'])) {
+                        $authorRole = $uRow['role'];
+                    }
+                }
+                if ($authorSubRole === '' && !empty($uRow['sub_role'])) {
+                    $authorSubRole = $uRow['sub_role'];
+                }
                 if (empty($authorName) || $authorName === $actor['username']) {
                     $authorName = $uRow['full_name'] ?: $actor['username'];
                 }
@@ -340,7 +373,10 @@ try {
         }
         $createdBy = $authorName;
 
-        $isTeacherAuthor = in_array(strtolower($authorRole), ['teacher', 'adviser', 'monitor'], true);
+        $isTeacherAuthor = isTeacherAnnouncementAuthorRole($authorRole) || isTeacherAnnouncementAuthorRole($authorSubRole);
+        if ($isTeacherAuthor && strtolower(trim((string)$authorRole)) === '') {
+            $authorRole = 'teacher';
+        }
         if ($isTeacherAuthor) {
             $normAudience = strtolower($audience);
             $normTarget = strtolower($targetValue);
@@ -504,6 +540,9 @@ try {
             $rId = isset($rec['id']) ? (int)$rec['id'] : null;
 
             if ($rUsername === '' || $rUsername === $actor['username']) {
+                continue;
+            }
+            if ($isTeacherAuthor && strtolower(trim((string) $rRole)) !== 'student') {
                 continue;
             }
 
