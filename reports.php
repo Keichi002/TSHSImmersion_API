@@ -607,9 +607,13 @@ try {
                     $tSubParams[] = $teacherUser2;
                 }
                 $adviserSection = $tCtx['section'];
+                $adviserTrack = $tCtx['track'];
                 if ($adviserSection !== '') {
-                    $tSubWhere[] = 'LOWER(TRIM(sp2.section)) = LOWER(TRIM(?))';
+                    $tSubWhere[] = '((sp2.teacher_id IS NULL OR sp2.teacher_id = 0) AND TRIM(COALESCE(sp2.teacher_username, "")) = "" AND LOWER(TRIM(sp2.section)) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp2.strand), ""), TRIM(sp2.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp2.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
                     $tSubParams[] = $adviserSection;
+                    $tSubParams[] = $adviserTrack;
+                    $tSubParams[] = $adviserTrack;
+                    $tSubParams[] = $adviserTrack;
                 }
                 $tPred = implode(' OR ', $tSubWhere);
             }
@@ -721,7 +725,7 @@ try {
         }
 
         $spLookupStmt = $pdo->prepare('
-            SELECT id, full_name, company_assignment, teacher_username, monitor_username, supervisor_username
+            SELECT id, full_name, company_assignment, teacher_id, teacher_username, monitor_username, supervisor_username
             FROM student_profiles
             WHERE user_id = ?
                OR user_id IN (SELECT id FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)))
@@ -841,17 +845,22 @@ try {
         $actor = actorFromRequest($input);
         logAudit($pdo, $username, $actor['userId'], 'Submitted Daily Accomplishment Journal', 'journal', $id, 'success', "Journal submitted for {$date}");
 
-        $notifiedTeachers = [];
-        foreach (['teacher_username' => 'teacher', 'monitor_username' => 'monitor'] as $tField => $defaultNotifRole) {
-            $tUser = trim((string)($spRow[$tField] ?? ''));
-            if ($tUser !== '' && !isset($notifiedTeachers[strtolower($tUser)])) {
-                $notifiedTeachers[strtolower($tUser)] = true;
-                $roleStmt = $pdo->prepare('SELECT role FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
-                $roleStmt->execute([$tUser]);
-                $actualRole = strtolower(trim((string)($roleStmt->fetchColumn() ?: $defaultNotifRole)));
-                createNotification($pdo, $tUser, $actualRole ?: $defaultNotifRole, 'report_submitted', 'New Accomplishment Report',
-                    "{$studentName} submitted an accomplishment report for {$date}.", $id);
-            }
+        // Daily journals are sent only to the student's own adviser (never broadcast to other advisers).
+        $adviserUser = trim((string)($spRow['teacher_username'] ?? ''));
+        $adviserId = (int)($spRow['teacher_id'] ?? 0);
+        if ($adviserUser === '' && $adviserId > 0) {
+            try {
+                $advStmt = $pdo->prepare('SELECT username FROM users WHERE id = ? LIMIT 1');
+                $advStmt->execute([$adviserId]);
+                $adviserUser = trim((string)($advStmt->fetchColumn() ?: ''));
+            } catch (Throwable $e) {}
+        }
+        if ($adviserUser !== '') {
+            $roleStmt = $pdo->prepare('SELECT role FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+            $roleStmt->execute([$adviserUser]);
+            $actualRole = strtolower(trim((string)($roleStmt->fetchColumn() ?: 'teacher')));
+            createNotification($pdo, $adviserUser, $actualRole ?: 'teacher', 'report_submitted', 'New Accomplishment Report',
+                "{$studentName} submitted an accomplishment report for {$date}.", $id);
         }
 
         // Notify assigned host company supervisor(s) for daily journal endorsement
