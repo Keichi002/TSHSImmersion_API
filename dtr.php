@@ -327,14 +327,14 @@ try {
                     SELECT id FROM student_profiles
                     WHERE (teacher_id = ? AND ? > 0)
                        OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(TRIM(COALESCE(track, ""))) = LOWER(TRIM(?))))
+                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)))
                 )
                 OR dtr_records.student_id IN (
                     SELECT user_id FROM student_profiles
                     WHERE user_id IS NOT NULL AND (
                         (teacher_id = ? AND ? > 0)
                         OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                        OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(TRIM(COALESCE(track, ""))) = LOWER(TRIM(?))))
+                        OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)))
                     )
                 )
                 OR dtr_records.username IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)))
@@ -343,17 +343,17 @@ try {
                     SELECT LOWER(TRIM(COALESCE(full_name, ""))) FROM student_profiles
                     WHERE (teacher_id = ? AND ? > 0)
                        OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(TRIM(COALESCE(track, ""))) = LOWER(TRIM(?))))
+                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)))
                 )
             )';
             array_push(
                 $params,
                 $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection,
                 $teacherId, $teacherId, $teacherUser,
                 $teacherId, $teacherId, $teacherUser, $tSection, $tSection,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection
             );
         }
 

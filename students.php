@@ -310,7 +310,7 @@ try {
                     (sp.teacher_id = ? AND sp.teacher_id > 0) 
                     OR (sp.teacher_username = ? AND sp.teacher_username != "")
                     OR (? != "" AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
-                    OR (? != "" AND sp.section = ? AND (? = "" OR sp.track = ?))
+                    OR (? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)))
                 )
                 AND (sp.full_name != ? OR ? = "")
                 GROUP BY sp.id
@@ -324,8 +324,6 @@ try {
                 $teacherName,
                 $teacherSection,
                 $teacherSection,
-                $teacherTrack,
-                $teacherTrack,
                 $teacherName,
                 $teacherName
             ]);
@@ -443,8 +441,10 @@ try {
         $lastName = $nameParts['lastName'];
         $suffix = $nameParts['suffix'];
         $lrn = trim($input['lrn'] ?? '');
-        $track = trim($input['track'] ?? 'TVL-ICT');
-        $section = trim($input['section'] ?? 'A');
+        $rawTrack = trim((string)($input['track'] ?? ''));
+        $rawSection = trim((string)($input['section'] ?? ''));
+        $track = $rawTrack !== '' ? $rawTrack : 'TVL-ICT';
+        $section = $rawSection !== '' ? $rawSection : 'A';
         $schoolYear = trim($input['schoolYear'] ?? ($input['school_year'] ?? '2026-2027'));
         $companyAssignment = trim($input['companyAssignment'] ?? ($input['company_assignment'] ?? ''));
         $contactNumber = trim($input['contactNumber'] ?? ($input['contact_number'] ?? ($input['contact'] ?? '')));
@@ -493,11 +493,11 @@ try {
                 $teacherId = (int)$tRow['id'];
                 $teacherName = $tRow['full_name'];
                 $teacherUsername = $tRow['username'];
-                // Inherit teacher section and track
-                if (!empty($tRow['section_assignment'])) {
+                // Inherit teacher section and track only when not explicitly supplied
+                if ($rawSection === '' && !empty($tRow['section_assignment'])) {
                     $section = $tRow['section_assignment'];
                 }
-                if (!empty($tRow['track'])) {
+                if ($rawTrack === '' && !empty($tRow['track'])) {
                     $track = $tRow['track'];
                 }
             } else {
@@ -513,10 +513,10 @@ try {
                 $teacherId = (int)$tRow2['id'];
                 $teacherName = $tRow2['full_name'];
                 $teacherUsername = $tRow2['username'];
-                if (!empty($tRow2['section_assignment'])) {
+                if ($rawSection === '' && !empty($tRow2['section_assignment'])) {
                     $section = $tRow2['section_assignment'];
                 }
-                if (!empty($tRow2['track'])) {
+                if ($rawTrack === '' && !empty($tRow2['track'])) {
                     $track = $tRow2['track'];
                 }
             }

@@ -1279,6 +1279,46 @@ try {
                     }
                 }
             }
+            if ($teacherId <= 0 && $section !== '') {
+                // Match active teacher assigned to the same section across any strand
+                $tCheckSec = $pdo->prepare(
+                    "SELECT id, full_name, username FROM users
+                     WHERE role IN ('teacher', 'adviser')
+                       AND LOWER(TRIM(COALESCE(section_assignment, ''))) = LOWER(TRIM(?))
+                       AND status = 'active'
+                     LIMIT 1"
+                );
+                $tCheckSec->execute([$section]);
+                $tRowSec = $tCheckSec->fetch();
+                if ($tRowSec) {
+                    $teacherId       = (int)$tRowSec['id'];
+                    $teacherName     = $teacherName     ?: $tRowSec['full_name'];
+                    $teacherUsername = $teacherUsername ?: $tRowSec['username'];
+                } else {
+                    $tCheckAr = $pdo->prepare(
+                        "SELECT u.id, u.full_name, u.username
+                         FROM academic_records ar
+                         INNER JOIN users u
+                           ON u.role IN ('teacher', 'adviser')
+                          AND u.status = 'active'
+                          AND (
+                              LOWER(TRIM(u.full_name)) = LOWER(TRIM(ar.teacher_name))
+                              OR LOWER(TRIM(u.username)) = LOWER(TRIM(ar.teacher_name))
+                          )
+                         WHERE LOWER(TRIM(ar.section_name)) = LOWER(TRIM(?))
+                           AND TRIM(COALESCE(ar.teacher_name, '')) != ''
+                         ORDER BY ar.id ASC
+                         LIMIT 1"
+                    );
+                    $tCheckAr->execute([$section]);
+                    $tRowAr = $tCheckAr->fetch();
+                    if ($tRowAr) {
+                        $teacherId       = (int)$tRowAr['id'];
+                        $teacherName     = $teacherName     ?: $tRowAr['full_name'];
+                        $teacherUsername = $teacherUsername ?: $tRowAr['username'];
+                    }
+                }
+            }
             if ($teacherId <= 0) {
                 // Last resort: pick the first teacher in the DB
                 $tCheck = $pdo->query('SELECT id, full_name, username FROM users WHERE role = "teacher" LIMIT 1');
