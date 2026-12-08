@@ -762,9 +762,7 @@ try {
             if (!$supervisor['assigned']) {
                 jsonError('Please select a workplace supervisor before deploying students.', 400);
             }
-            if (!$monitor['assigned']) {
-                jsonError('Please select a teacher monitor before deploying students.', 400);
-            }
+            $monitor = resolveCompanyDeploymentMonitor($pdo, $targetCompany, $monitor, $input);
 
             $supervisorId = $supervisor['id'];
             $supervisorUsername = $supervisor['username'];
@@ -1155,15 +1153,25 @@ try {
             $supervisorUsername = null;
             $supervisorName = null;
             $hasSupervisorField = true;
+            $monitorId = null;
+            $monitorUsername = null;
+            $monitorName = null;
+            $hasMonitorField = true;
         }
 
-        $hasMonitorField = array_key_exists('monitor_id', $input) || array_key_exists('monitorId', $input) || array_key_exists('monitorUsername', $input) || array_key_exists('monitor_username', $input) || array_key_exists('monitorName', $input) || array_key_exists('monitor_name', $input) || array_key_exists('teacherMonitor', $input);
-        $monitor = resolveDeploymentParticipant($pdo, $input, 'monitor');
+        $hasMonitorField = $hasMonitorField ?? (array_key_exists('monitor_id', $input) || array_key_exists('monitorId', $input) || array_key_exists('monitorUsername', $input) || array_key_exists('monitor_username', $input) || array_key_exists('monitorName', $input) || array_key_exists('monitor_name', $input) || array_key_exists('teacherMonitor', $input));
+        $monitor = ($company === null)
+            ? ['id' => null, 'username' => null, 'name' => null, 'assigned' => false]
+            : resolveDeploymentParticipant($pdo, $input, 'monitor');
         $monitorId = $monitor['id'];
         $monitorUsername = $monitor['username'] ?? '';
         $monitorName = $monitor['name'] ?? '';
 
         $isDeployAction = (!empty($input['action']) && $input['action'] === 'deploy');
+        $effectiveCompanyForMonitor = ($company !== null && isMeaningfulAssignmentValue($company))
+            ? $company
+            : ($company === null ? '' : trim((string)($existing['company_assignment'] ?? '')));
+
         if ($isDeployAction && $effectiveRole !== 'student') {
             if (!isMeaningfulAssignmentValue($company)) {
                 jsonError('Please select an accredited partner industry before deploying the student.', 400);
@@ -1171,21 +1179,36 @@ try {
             if (!$supervisor['assigned']) {
                 jsonError('Please select a workplace supervisor before deploying the student.', 400);
             }
-            if (!$monitor['assigned']) {
-                jsonError('Please select a teacher monitor before deploying the student.', 400);
-            }
+            $monitor = resolveCompanyDeploymentMonitor($pdo, $company, $monitor, $input);
+            $monitorId = $monitor['id'];
+            $monitorUsername = $monitor['username'] ?? '';
+            $monitorName = $monitor['name'] ?? '';
             $hasSupervisorField = true;
             $hasMonitorField = true;
         } elseif ($effectiveRole !== 'student' && $hasCompanyField && isMeaningfulAssignmentValue($company) && strcasecmp($company, trim((string)($existing['company_assignment'] ?? ''))) !== 0) {
             $existingSupOk = !empty($existing['supervisor_id']) || isMeaningfulAssignmentValue($existing['supervisor_username'] ?? '') || isMeaningfulAssignmentValue($existing['supervisor_name'] ?? '');
-            $existingMonOk = !empty($existing['monitor_id']) || isMeaningfulAssignmentValue($existing['monitor_username'] ?? '') || isMeaningfulAssignmentValue($existing['monitor_name'] ?? '');
             $effectiveSupOk = $hasSupervisorField ? $supervisor['assigned'] : $existingSupOk;
-            $effectiveMonOk = $hasMonitorField ? $monitor['assigned'] : $existingMonOk;
             if (!$effectiveSupOk) {
                 jsonError('Please select a workplace supervisor before deploying the student.', 400);
             }
-            if (!$effectiveMonOk) {
-                jsonError('Please select a teacher monitor before deploying the student.', 400);
+            $monitor = resolveCompanyDeploymentMonitor($pdo, $company, $hasMonitorField ? $monitor : [], $input);
+            $monitorId = $monitor['id'];
+            $monitorUsername = $monitor['username'] ?? '';
+            $monitorName = $monitor['name'] ?? '';
+            $hasMonitorField = true;
+        } elseif ($effectiveRole !== 'student' && $hasMonitorField && $company !== null) {
+            if (!isMeaningfulAssignmentValue($effectiveCompanyForMonitor)) {
+                if (hasSelfSentinelMonitorInput($input)) {
+                    jsonError('Students cannot be auto-assigned to Adviser / Self. Select a company with an assigned monitoring teacher.', 400);
+                }
+                if ($monitor['assigned']) {
+                    jsonError('Cannot assign a Teacher Monitor without first assigning a host partner company.', 400);
+                }
+            } else {
+                $monitor = resolveCompanyDeploymentMonitor($pdo, $effectiveCompanyForMonitor, $monitor, $input);
+                $monitorId = $monitor['id'];
+                $monitorUsername = $monitor['username'] ?? '';
+                $monitorName = $monitor['name'] ?? '';
             }
         }
 
@@ -1295,7 +1318,7 @@ try {
             );
         } elseif ($company === null && $hasCompanyField) {
             try {
-                $saUpd = $pdo->prepare('UPDATE student_assignments SET status = "withdrawn", supervisor_id = NULL, supervisor_username = NULL, supervisor_name = NULL, updated_at = NOW() WHERE student_id = ? AND status IN ("assigned","active")');
+                $saUpd = $pdo->prepare('UPDATE student_assignments SET status = "withdrawn", supervisor_id = NULL, supervisor_username = NULL, supervisor_name = NULL, monitor_id = NULL, monitor_username = NULL, updated_at = NOW() WHERE student_id = ? AND status IN ("assigned","active")');
                 $saUpd->execute([$targetId]);
             } catch (Throwable $e) {}
         }

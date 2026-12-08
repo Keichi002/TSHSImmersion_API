@@ -1977,7 +1977,7 @@ function resolveDeploymentParticipant(PDO $pdo, array $input, string $prefix): a
     $id = $idVal > 0 ? $idVal : null;
 
     $rawUser = trim((string) ($input[$camelUser] ?? ($input[$snakeUser] ?? '')));
-    $username = isMeaningfulAssignmentValue($rawUser) ? $rawUser : '';
+    $username = (strcasecmp($rawUser, 'SELF') !== 0 && isMeaningfulAssignmentValue($rawUser)) ? $rawUser : '';
 
     $rawName = trim((string) ($input[$camelName] ?? ($input[$snakeName] ?? '')));
     $name = isMeaningfulAssignmentValue($rawName) ? $rawName : '';
@@ -2005,6 +2005,109 @@ function resolveDeploymentParticipant(PDO $pdo, array $input, string $prefix): a
         'name'     => $name !== '' ? $name : null,
         'assigned' => $assigned,
     ];
+}
+
+/**
+ * Find all active monitoring-capable teacher/monitor accounts explicitly assigned
+ * to the given host partner company in `users.company_assignment`.
+ */
+function findActiveCompanyMonitors(PDO $pdo, string $companyName): array
+{
+    $targetKey = normalizeCompanyCompareKey($companyName);
+    if ($targetKey === '') {
+        return [];
+    }
+
+    $stmt = $pdo->query("
+        SELECT id, username, full_name, role, sub_role, company_assignment, status
+        FROM users
+        WHERE (
+            LOWER(TRIM(COALESCE(role, ''))) IN ('teacher', 'adviser', 'monitor', 'teacher_monitor', 'teacher monitor', 'teacher_adviser', 'teacher adviser')
+            OR LOWER(TRIM(COALESCE(sub_role, ''))) = 'monitor'
+        )
+          AND LOWER(TRIM(COALESCE(status, 'active'))) = 'active'
+        ORDER BY id ASC
+    ");
+    if (!$stmt) {
+        return [];
+    }
+
+    $matches = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $assignedList = parseCompanyAssignmentList($row['company_assignment'] ?? '');
+        foreach ($assignedList as $comp) {
+            if (normalizeCompanyCompareKey($comp) === $targetKey) {
+                $uname = trim((string) ($row['username'] ?? ''));
+                $fname = trim((string) ($row['full_name'] ?? '')) ?: $uname;
+                $matches[] = [
+                    'id'       => (int) $row['id'],
+                    'username' => $uname !== '' ? $uname : null,
+                    'name'     => $fname !== '' ? $fname : null,
+                    'assigned' => true,
+                ];
+                break;
+            }
+        }
+    }
+    return $matches;
+}
+
+/**
+ * Check whether any monitor input field carries the legacy 'SELF' (Adviser / Self) sentinel.
+ */
+function hasSelfSentinelMonitorInput(array $input): bool
+{
+    foreach (['monitorId', 'monitor_id', 'monitorUsername', 'monitor_username', 'monitorName', 'monitor_name', 'teacherMonitor'] as $key) {
+        if (isset($input[$key]) && strcasecmp(trim((string) $input[$key]), 'SELF') === 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Resolve and validate the monitoring teacher for a student deployment to `$companyName`:
+ * - Rejects legacy 'SELF' (Adviser / Self) sentinel values.
+ * - Rejects deployment if no active monitoring teacher is assigned to `$companyName`.
+ * - Rejects if the caller explicitly specified a teacher/adviser NOT assigned to `$companyName`.
+ * - Auto-assigns the company's assigned monitoring teacher when omitted.
+ */
+function resolveCompanyDeploymentMonitor(PDO $pdo, string $companyName, array $requestedMonitor = [], array $rawInput = []): array
+{
+    if (!empty($rawInput) && hasSelfSentinelMonitorInput($rawInput)) {
+        jsonError("Students cannot be auto-assigned to Adviser / Self. Assign a monitoring teacher to '{$companyName}' first.", 400);
+    }
+    $companyMonitors = findActiveCompanyMonitors($pdo, $companyName);
+    if (empty($companyMonitors)) {
+        jsonError("Cannot deploy to '{$companyName}': No active Teacher Monitor is assigned to this company. Assign a monitoring teacher to '{$companyName}' under User Accounts first.", 400);
+    }
+
+    $hasRequested = !empty($requestedMonitor['assigned'])
+        || !empty($requestedMonitor['id'])
+        || trim((string) ($requestedMonitor['username'] ?? '')) !== ''
+        || trim((string) ($requestedMonitor['name'] ?? '')) !== '';
+
+    if (!$hasRequested) {
+        return $companyMonitors[0];
+    }
+
+    $reqId = isset($requestedMonitor['id']) ? (int) $requestedMonitor['id'] : 0;
+    $reqUser = strtolower(trim((string) ($requestedMonitor['username'] ?? '')));
+    $reqName = strtolower(trim((string) ($requestedMonitor['name'] ?? '')));
+
+    foreach ($companyMonitors as $cm) {
+        $cmUser = strtolower(trim((string) ($cm['username'] ?? '')));
+        $cmName = strtolower(trim((string) ($cm['name'] ?? '')));
+        if (
+            ($reqId > 0 && $reqId === (int) $cm['id'])
+            || ($reqUser !== '' && $cmUser !== '' && $reqUser === $cmUser)
+            || ($reqName !== '' && $cmName !== '' && $reqName === $cmName)
+        ) {
+            return $cm;
+        }
+    }
+
+    jsonError("Invalid Teacher Monitor for '{$companyName}': Students can only be assigned to a monitoring teacher assigned to that company.", 400);
 }
 
 /**
