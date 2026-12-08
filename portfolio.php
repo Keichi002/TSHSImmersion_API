@@ -376,11 +376,28 @@ try {
                 continue;
             }
             $stLower = strtolower(trim((string)($sr['status'] ?? '')));
+            $rawTIn = trim((string)($sr['time_in'] ?? ''));
+            $rawTOut = trim((string)($sr['time_out'] ?? ''));
+            $isPlaceholderIn = ($rawTIn === '' || $rawTIn === '00:00:00' || $rawTIn === '00:00');
+            $isPlaceholderOut = ($rawTOut === '' || $rawTOut === '00:00:00' || $rawTOut === '00:00');
+            $hasRealClockIn = !$isPlaceholderIn || !empty($sr['am_time_in']) || !empty($sr['pm_time_in']);
+            $isAbsenceRow = in_array($stLower, ['absent', 'unexcused', 'excused', 'make-up duty', 'make-up completed'], true)
+                || (!$hasRealClockIn && $stLower === 'approved');
+            if ($isAbsenceRow || $isPlaceholderIn) {
+                $sr['time_in'] = null;
+            }
+            if ($isAbsenceRow || $isPlaceholderOut) {
+                $sr['time_out'] = null;
+            }
+            if ($isAbsenceRow && $stLower === 'approved') {
+                $sr['status'] = 'Absent';
+                $stLower = 'absent';
+            }
             $effHrs = computeEffectiveDtrHours($sr);
             $sr['hours_rendered'] = number_format($effHrs, 2, '.', '');
             $sr['hoursRendered'] = $effHrs;
             $totalHours += $effHrs;
-            if ($stLower === 'absent') {
+            if ($stLower === 'absent' || $stLower === 'unexcused') {
                 $absentCount++;
             } elseif ($stLower === 'late') {
                 $lateCount++;
