@@ -12,6 +12,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 
 try {
     $pdo = getConnection();
+    ensureStudentProfileNameColumns($pdo);
     startSessionIfNeeded();
 
     $sessionUser = getCurrentUserSession();
@@ -178,7 +179,7 @@ try {
 
         if ($viewAll) {
             $sql = '
-                SELECT id, full_name, lrn, email, is_claimed, created_at 
+                SELECT id, full_name, first_name, middle_name, last_name, lrn, email, dob, age, place_of_birth, gender, civil_status, contact_number, is_claimed, created_at 
                 FROM student_roster_imports 
                 WHERE teacher_id = ? 
             ';
@@ -198,8 +199,18 @@ try {
                 return [
                     'id' => (int)$r['id'],
                     'fullName' => $r['full_name'],
+                    'firstName' => $r['first_name'] ?? '',
+                    'middleName' => $r['middle_name'] ?? '',
+                    'lastName' => $r['last_name'] ?? '',
                     'lrn' => $r['lrn'],
                     'email' => $r['email'] ?? '',
+                    'birthDate' => $r['dob'] ?? '',
+                    'dob' => $r['dob'] ?? '',
+                    'age' => $r['age'] !== null ? (int)$r['age'] : '',
+                    'placeOfBirth' => $r['place_of_birth'] ?? '',
+                    'gender' => $r['gender'] ?? '',
+                    'civilStatus' => $r['civil_status'] ?? '',
+                    'contactNumber' => $r['contact_number'] ?? '',
                     'isClaimed' => (int)$r['is_claimed'] === 1,
                     'createdAt' => $r['created_at']
                 ];
@@ -213,7 +224,7 @@ try {
         }
 
         $sql = '
-            SELECT id, full_name, lrn, email, contact_number, is_claimed, created_at 
+            SELECT id, full_name, first_name, middle_name, last_name, lrn, email, dob, age, place_of_birth, gender, civil_status, contact_number, is_claimed, created_at 
             FROM student_roster_imports 
             WHERE teacher_id = ?
         ';
@@ -235,8 +246,17 @@ try {
             return [
                 'id' => (int)$r['id'],
                 'fullName' => $r['full_name'],
+                'firstName' => $r['first_name'] ?? '',
+                'middleName' => $r['middle_name'] ?? '',
+                'lastName' => $r['last_name'] ?? '',
                 'lrn' => $r['lrn'],
                 'email' => $r['email'] ?? '',
+                'birthDate' => $r['dob'] ?? '',
+                'dob' => $r['dob'] ?? '',
+                'age' => $r['age'] !== null ? (int)$r['age'] : '',
+                'placeOfBirth' => $r['place_of_birth'] ?? '',
+                'gender' => $r['gender'] ?? '',
+                'civilStatus' => $r['civil_status'] ?? '',
                 'contactNumber' => $r['contact_number'] ?? '',
                 'isClaimed' => (int)$r['is_claimed'] === 1
             ];

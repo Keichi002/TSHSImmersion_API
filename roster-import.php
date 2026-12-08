@@ -119,19 +119,19 @@ try {
     $skippedRows = [];
 
     $checkStmt = $pdo->prepare('SELECT id FROM student_roster_imports WHERE teacher_id = ? AND lrn = ?');
-    $updateStmt = $pdo->prepare('UPDATE student_roster_imports SET full_name = ?, email = COALESCE(NULLIF(?, ""), NULLIF(email, "")), contact_number = COALESCE(NULLIF(?, ""), contact_number), track = COALESCE(NULLIF(?, ""), track), section = COALESCE(NULLIF(?, ""), section), is_claimed = 1 WHERE id = ?');
+    $updateStmt = $pdo->prepare('UPDATE student_roster_imports SET full_name = ?, first_name = COALESCE(NULLIF(?, ""), first_name), middle_name = COALESCE(NULLIF(?, ""), middle_name), last_name = COALESCE(NULLIF(?, ""), last_name), email = COALESCE(NULLIF(?, ""), NULLIF(email, "")), dob = COALESCE(NULLIF(?, ""), dob), age = COALESCE(?, age), place_of_birth = COALESCE(NULLIF(?, ""), place_of_birth), gender = COALESCE(NULLIF(?, ""), gender), civil_status = COALESCE(NULLIF(?, ""), civil_status), contact_number = COALESCE(NULLIF(?, ""), contact_number), track = COALESCE(NULLIF(?, ""), track), section = COALESCE(NULLIF(?, ""), section), is_claimed = 1 WHERE id = ?');
     $insertStmt = $pdo->prepare('
-        INSERT INTO student_roster_imports (teacher_id, teacher_username, full_name, lrn, email, contact_number, track, section, is_claimed)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+        INSERT INTO student_roster_imports (teacher_id, teacher_username, full_name, first_name, middle_name, last_name, lrn, email, dob, age, place_of_birth, gender, civil_status, contact_number, track, section, is_claimed)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
     ');
 
     $spCheckStmt = $pdo->prepare('SELECT id, teacher_id FROM student_profiles WHERE lrn = ?');
     $spUpsertStmt = $pdo->prepare('
         INSERT INTO student_profiles (
-            full_name, first_name, middle_name, last_name, lrn, email, gender, contact_number, track, section, school_year, company_assignment, status,
+            full_name, first_name, middle_name, last_name, lrn, email, dob, age, place_of_birth, gender, civil_status, contact_number, track, section, school_year, company_assignment, status,
             teacher_id, teacher_username, teacher_name
         ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "2026-2027", ?, "active",
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "2026-2027", ?, "active",
             ?, ?, ?
         )
         ON DUPLICATE KEY UPDATE
@@ -140,7 +140,11 @@ try {
             middle_name = COALESCE(NULLIF(VALUES(middle_name), ""), middle_name),
             last_name = COALESCE(NULLIF(VALUES(last_name), ""), last_name),
             email = COALESCE(NULLIF(VALUES(email), ""), NULLIF(email, "")),
+            dob = COALESCE(NULLIF(VALUES(dob), ""), dob),
+            age = COALESCE(VALUES(age), age),
+            place_of_birth = COALESCE(NULLIF(VALUES(place_of_birth), ""), place_of_birth),
             gender = COALESCE(NULLIF(VALUES(gender), ""), gender),
+            civil_status = COALESCE(NULLIF(VALUES(civil_status), ""), civil_status),
             contact_number = COALESCE(VALUES(contact_number), contact_number),
             track = COALESCE(VALUES(track), track),
             section = COALESCE(VALUES(section), section),
@@ -177,7 +181,11 @@ try {
         $fullName = $nameParts['fullName'] !== '' ? formatFormalTitleCase($nameParts['fullName']) : $fullName;
         $lrn = trim((string)($entry['lrn'] ?? ''));
         $email = strtolower(trim((string)($entry['email'] ?? '')));
+        $birthDate = trim((string)($entry['birthDate'] ?? $entry['dob'] ?? ''));
+        $age = isset($entry['age']) && $entry['age'] !== '' && $entry['age'] !== null ? (int)$entry['age'] : null;
+        $placeOfBirth = trim((string)($entry['placeOfBirth'] ?? ''));
         $gender = trim((string)($entry['gender'] ?? ''));
+        $civilStatus = trim((string)($entry['civilStatus'] ?? ''));
         $contactNumber = trim((string)($entry['contactNumber'] ?? ''));
         $track = !empty($entry['track']) ? trim((string)$entry['track']) : ($teacherTrack !== '' ? $teacherTrack : 'TVL-ICT');
         $section = !empty($entry['section']) ? formatFormalTitleCase((string)$entry['section']) : ($teacherSection !== '' ? formatFormalTitleCase($teacherSection) : 'A');
@@ -190,6 +198,11 @@ try {
                 'name' => $fullName,
                 'lrn' => $lrn,
                 'email' => $email,
+                'birthDate' => $birthDate,
+                'age' => $age,
+                'placeOfBirth' => $placeOfBirth,
+                'gender' => $gender,
+                'civilStatus' => $civilStatus,
                 'contact' => $contactNumber,
                 'status' => 'invalid',
                 'reason' => $reason
@@ -201,7 +214,11 @@ try {
                 'lastName' => $lastName,
                 'lrn' => $lrn,
                 'email' => $email,
+                'birthDate' => $birthDate,
+                'age' => $age,
+                'placeOfBirth' => $placeOfBirth,
                 'gender' => $gender,
+                'civilStatus' => $civilStatus,
                 'contact' => $contactNumber,
                 'track' => $track,
                 'section' => $section,
@@ -221,6 +238,11 @@ try {
                     'name' => $fullName,
                     'lrn' => $lrn,
                     'email' => $email,
+                    'birthDate' => $birthDate,
+                    'age' => $age,
+                    'placeOfBirth' => $placeOfBirth,
+                    'gender' => $gender,
+                    'civilStatus' => $civilStatus,
                     'contact' => $contactNumber,
                     'status' => 'duplicate_email',
                     'reason' => $reason
@@ -232,7 +254,11 @@ try {
                     'lastName' => $lastName,
                     'lrn' => $lrn,
                     'email' => $email,
+                    'birthDate' => $birthDate,
+                    'age' => $age,
+                    'placeOfBirth' => $placeOfBirth,
                     'gender' => $gender,
+                    'civilStatus' => $civilStatus,
                     'contact' => $contactNumber,
                     'track' => $track,
                     'section' => $section,
@@ -263,7 +289,11 @@ try {
                 'lastName' => $lastName,
                 'lrn' => $lrn,
                 'email' => $email,
+                'birthDate' => $birthDate,
+                'age' => $age,
+                'placeOfBirth' => $placeOfBirth,
                 'gender' => $gender,
+                'civilStatus' => $civilStatus,
                 'contact' => $contactNumber,
                 'track' => $track,
                 'section' => $section,
@@ -280,7 +310,11 @@ try {
             $lastName !== '' ? $lastName : null,
             $lrn,
             $email !== '' ? $email : null,
+            $birthDate !== '' ? $birthDate : null,
+            $age,
+            $placeOfBirth !== '' ? $placeOfBirth : null,
             $gender !== '' ? $gender : null,
+            $civilStatus !== '' ? $civilStatus : null,
             $contactNumber !== '' ? $contactNumber : null,
             $track,
             $section,
@@ -302,7 +336,15 @@ try {
         if ($existing) {
             $updateStmt->execute([
                 $fullName,
+                $firstName !== '' ? $firstName : null,
+                $middleName !== '' ? $middleName : null,
+                $lastName !== '' ? $lastName : null,
                 $email !== '' ? $email : null,
+                $birthDate !== '' ? $birthDate : null,
+                $age,
+                $placeOfBirth !== '' ? $placeOfBirth : null,
+                $gender !== '' ? $gender : null,
+                $civilStatus !== '' ? $civilStatus : null,
                 $contactNumber !== '' ? $contactNumber : null,
                 $track,
                 $section,
@@ -313,8 +355,16 @@ try {
                 $teacherId,
                 $teacherUsername,
                 $fullName,
+                $firstName !== '' ? $firstName : null,
+                $middleName !== '' ? $middleName : null,
+                $lastName !== '' ? $lastName : null,
                 $lrn,
                 $email !== '' ? $email : null,
+                $birthDate !== '' ? $birthDate : null,
+                $age,
+                $placeOfBirth !== '' ? $placeOfBirth : null,
+                $gender !== '' ? $gender : null,
+                $civilStatus !== '' ? $civilStatus : null,
                 $contactNumber !== '' ? $contactNumber : null,
                 $track,
                 $section
@@ -329,7 +379,12 @@ try {
             'lastName' => $lastName,
             'lrn' => $lrn,
             'email' => $email,
+            'birthDate' => $birthDate,
+            'dob' => $birthDate,
+            'age' => $age,
+            'placeOfBirth' => $placeOfBirth,
             'gender' => $gender,
+            'civilStatus' => $civilStatus,
             'contact' => $contactNumber,
             'contactNumber' => $contactNumber,
             'track' => $track,

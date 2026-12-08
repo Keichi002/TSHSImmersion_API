@@ -647,8 +647,12 @@ try {
             }
             $email = '';
         }
-        $dob = trim($input['dob'] ?? ($input['birthdate'] ?? ''));
+        $dob = trim($input['dob'] ?? ($input['birthDate'] ?? ($input['birthdate'] ?? '')));
+        $ageRaw = trim((string)($input['age'] ?? ''));
+        $age = ($ageRaw !== '' && preg_match('/^\d{1,3}$/', $ageRaw)) ? (int)$ageRaw : null;
+        $placeOfBirth = trim($input['placeOfBirth'] ?? ($input['place_of_birth'] ?? ''));
         $gender = trim($input['gender'] ?? '');
+        $civilStatus = trim($input['civilStatus'] ?? ($input['civil_status'] ?? ''));
         $address = trim($input['address'] ?? '');
         $guardian = trim($input['guardian'] ?? ($input['parent'] ?? ''));
         $guardianContact = trim($input['guardianContact'] ?? ($input['guardian_contact'] ?? ''));
@@ -790,7 +794,10 @@ try {
                     contact_number = COALESCE(NULLIF(?, ""), contact_number),
                     email = COALESCE(NULLIF(?, ""), email),
                     dob = COALESCE(NULLIF(?, ""), dob),
+                    age = COALESCE(?, age),
+                    place_of_birth = COALESCE(NULLIF(?, ""), place_of_birth),
                     gender = COALESCE(NULLIF(?, ""), gender),
+                    civil_status = COALESCE(NULLIF(?, ""), civil_status),
                     address = COALESCE(NULLIF(?, ""), address),
                     guardian = COALESCE(NULLIF(?, ""), guardian),
                     guardian_contact = COALESCE(NULLIF(?, ""), guardian_contact),
@@ -815,7 +822,10 @@ try {
                 $contactNumber !== '' ? $contactNumber : null,
                 $email !== '' ? $email : null,
                 $dob !== '' ? $dob : null,
+                $age,
+                $placeOfBirth !== '' ? $placeOfBirth : null,
                 $gender !== '' ? $gender : null,
+                $civilStatus !== '' ? $civilStatus : null,
                 $address !== '' ? $address : null,
                 $guardian !== '' ? $guardian : null,
                 $guardianContact !== '' ? $guardianContact : null,
@@ -846,7 +856,13 @@ try {
                 'schoolYear' => $schoolYear ?: '2026-2027',
                 'companyAssignment' => $companyAssignment,
                 'email' => $email,
+                'dob' => $dob,
+                'birthDate' => $dob,
+                'age' => $age,
+                'placeOfBirth' => $placeOfBirth,
                 'gender' => $gender,
+                'civilStatus' => $civilStatus,
+                'contactNumber' => $contactNumber,
                 'teacherId' => $teacherId,
                 'teacherUsername' => $teacherUsername,
                 'teacherName' => $teacherName,
@@ -857,8 +873,8 @@ try {
         $stmt = $pdo->prepare('
             INSERT INTO student_profiles (
                 user_id, full_name, first_name, middle_name, last_name, suffix, lrn, track, section, school_year, company_assignment, contact_number, email,
-                dob, gender, address, guardian, guardian_contact, photo, teacher_id, teacher_username, teacher_name, sync_id, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                dob, age, place_of_birth, gender, civil_status, address, guardian, guardian_contact, photo, teacher_id, teacher_username, teacher_name, sync_id, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ');
         $stmt->execute([
             $userId,
@@ -875,7 +891,10 @@ try {
             $contactNumber !== '' ? $contactNumber : null,
             $email !== '' ? $email : null,
             $dob !== '' ? $dob : null,
+            $age,
+            $placeOfBirth !== '' ? $placeOfBirth : null,
             $gender !== '' ? $gender : null,
+            $civilStatus !== '' ? $civilStatus : null,
             $address !== '' ? $address : null,
             $guardian !== '' ? $guardian : null,
             $guardianContact !== '' ? $guardianContact : null,
@@ -919,7 +938,13 @@ try {
             'schoolYear' => $schoolYear ?: '2026-2027',
             'companyAssignment' => $companyAssignment,
             'email' => $email,
+            'dob' => $dob,
+            'birthDate' => $dob,
+            'age' => $age,
+            'placeOfBirth' => $placeOfBirth,
             'gender' => $gender,
+            'civilStatus' => $civilStatus,
+            'contactNumber' => $contactNumber,
             'teacherId' => $teacherId,
             'teacherUsername' => $teacherUsername,
             'teacherName' => $teacherName
@@ -1124,8 +1149,12 @@ try {
             }
             $email = '';
         }
-        $dob = trim($input['dob'] ?? ($input['birthdate'] ?? ''));
+        $dob = trim($input['dob'] ?? ($input['birthDate'] ?? ($input['birthdate'] ?? '')));
+        $ageRaw = trim((string)($input['age'] ?? ''));
+        $age = ($ageRaw !== '' && preg_match('/^\d{1,3}$/', $ageRaw)) ? (int)$ageRaw : null;
+        $placeOfBirth = trim($input['placeOfBirth'] ?? ($input['place_of_birth'] ?? ''));
         $gender = trim($input['gender'] ?? '');
+        $civilStatus = trim($input['civilStatus'] ?? ($input['civil_status'] ?? ''));
         $address = formatFormalTitleCase($input['address'] ?? '');
         $guardian = formatFormalTitleCase($input['guardian'] ?? ($input['parent'] ?? ''));
         $guardianContact = trim($input['guardianContact'] ?? ($input['guardian_contact'] ?? ''));

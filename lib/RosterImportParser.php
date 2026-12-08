@@ -56,7 +56,11 @@ class RosterImportParser {
         $lastNameIdx = -1;
         $lrnIdx = -1;
         $emailIdx = -1;
+        $birthDateIdx = -1;
+        $ageIdx = -1;
+        $placeOfBirthIdx = -1;
         $genderIdx = -1;
+        $civilStatusIdx = -1;
         $contactIdx = -1;
         $trackIdx = -1;
         $sectionIdx = -1;
@@ -80,8 +84,16 @@ class RosterImportParser {
                 $lrnIdx = $idx;
             } elseif ($emailIdx === -1 && preg_match('/contact\s*email|student\s*gmail|gmail|e?-?mail/i', $clean)) {
                 $emailIdx = $idx;
+            } elseif ($birthDateIdx === -1 && preg_match('/birth\s*date|birthdate|date\s*of\s*birth|\bdob\b/i', $clean)) {
+                $birthDateIdx = $idx;
+            } elseif ($ageIdx === -1 && preg_match('/^age$/i', $clean)) {
+                $ageIdx = $idx;
+            } elseif ($placeOfBirthIdx === -1 && preg_match('/place\s*of\s*birth|birth\s*place|birthplace/i', $clean)) {
+                $placeOfBirthIdx = $idx;
             } elseif ($genderIdx === -1 && preg_match('/sex\s*\(\s*gender\s*\)|\bgender\b|\bsex\b/i', $clean)) {
                 $genderIdx = $idx;
+            } elseif ($civilStatusIdx === -1 && preg_match('/civil\s*status|marital\s*status/i', $clean)) {
+                $civilStatusIdx = $idx;
             } elseif ($contactIdx === -1 && preg_match('/contact\s*no|contact\s*num|phone|mobile|cellphone|tel/i', $clean)) {
                 $contactIdx = $idx;
             } elseif ($contactIdx === -1 && preg_match('/\bcontact\b/i', $clean)) {
@@ -108,7 +120,11 @@ class RosterImportParser {
             'lastName' => $lastNameIdx,
             'lrn' => $lrnIdx,
             'email' => $emailIdx,
+            'birthDate' => $birthDateIdx,
+            'age' => $ageIdx,
+            'placeOfBirth' => $placeOfBirthIdx,
             'gender' => $genderIdx,
+            'civilStatus' => $civilStatusIdx,
             'contact' => $contactIdx,
             'track' => $trackIdx,
             'section' => $sectionIdx,
@@ -200,7 +216,11 @@ class RosterImportParser {
                 'lastName' => -1,
                 'lrn' => 1,
                 'email' => 2,
+                'birthDate' => -1,
+                'age' => -1,
+                'placeOfBirth' => -1,
                 'gender' => -1,
+                'civilStatus' => -1,
                 'contact' => -1,
                 'track' => -1,
                 'section' => -1,
@@ -242,7 +262,11 @@ class RosterImportParser {
             $lastNameIdx = $cols['lastName'] ?? -1;
             $lrnIdx = $cols['lrn'];
             $emailIdx = $cols['email'];
+            $birthDateIdx = $cols['birthDate'] ?? -1;
+            $ageIdx = $cols['age'] ?? -1;
+            $placeOfBirthIdx = $cols['placeOfBirth'] ?? -1;
             $genderIdx = $cols['gender'] ?? -1;
+            $civilStatusIdx = $cols['civilStatus'] ?? -1;
             $contactIdx = $cols['contact'];
             $trackIdx = $cols['track'];
             $sectionIdx = $cols['section'];
@@ -259,8 +283,14 @@ class RosterImportParser {
             $rawLrn = trim((string)($row[$lrnIdx] ?? ''));
             $lrn = SimpleXlsxReader::normalizeScientificInteger($rawLrn);
             $email = $emailIdx >= 0 ? trim((string)($row[$emailIdx] ?? '')) : '';
+            $rawBirthDate = $birthDateIdx >= 0 ? trim((string)($row[$birthDateIdx] ?? '')) : '';
+            $birthDate = self::normalizeBirthDateValue($rawBirthDate);
+            $rawAge = $ageIdx >= 0 ? trim((string)($row[$ageIdx] ?? '')) : '';
+            $age = ($rawAge !== '' && preg_match('/^\d{1,3}(?:\.0+)?$/', $rawAge)) ? (int)(float)$rawAge : null;
+            $placeOfBirth = $placeOfBirthIdx >= 0 ? trim((string)($row[$placeOfBirthIdx] ?? '')) : '';
             $rawGender = $genderIdx >= 0 ? trim((string)($row[$genderIdx] ?? '')) : '';
             $gender = self::normalizeGenderValue($rawGender);
+            $civilStatus = $civilStatusIdx >= 0 ? trim((string)($row[$civilStatusIdx] ?? '')) : '';
             $contactNumber = $contactIdx >= 0 ? trim((string)($row[$contactIdx] ?? '')) : '';
             $track = ($trackIdx >= 0 && !empty($row[$trackIdx])) ? trim((string)$row[$trackIdx]) : '';
             $section = ($sectionIdx >= 0 && !empty($row[$sectionIdx])) ? trim((string)$row[$sectionIdx]) : '';
@@ -274,7 +304,7 @@ class RosterImportParser {
             // Fallback: inspect other cells in the row for an email address
             if ($email === '') {
                 foreach ($row as $cIdx => $cellVal) {
-                    if (in_array($cIdx, [$nameIdx, $firstNameIdx, $middleNameIdx, $lastNameIdx, $lrnIdx, $genderIdx, $cols['timestamp'] ?? -1], true)) {
+                    if (in_array($cIdx, [$nameIdx, $firstNameIdx, $middleNameIdx, $lastNameIdx, $lrnIdx, $birthDateIdx, $ageIdx, $placeOfBirthIdx, $genderIdx, $civilStatusIdx, $cols['timestamp'] ?? -1], true)) {
                         continue;
                     }
                     $candidate = preg_replace('/^mailto:/i', '', trim((string)$cellVal));
@@ -321,7 +351,12 @@ class RosterImportParser {
                 'lastName' => $lastName,
                 'lrn' => $lrn,
                 'email' => $email,
+                'birthDate' => $birthDate,
+                'dob' => $birthDate,
+                'age' => $age,
+                'placeOfBirth' => $placeOfBirth,
                 'gender' => $gender,
+                'civilStatus' => $civilStatus,
                 'contactNumber' => $contactNumber,
                 'track' => $track,
                 'section' => $section,
@@ -330,6 +365,34 @@ class RosterImportParser {
         }
 
         return $extracted;
+    }
+
+    public static function normalizeBirthDateValue(string $raw): string {
+        $clean = trim($raw);
+        if ($clean === '' || preg_match('/^(birth\s*date|birthdate|date\s*of\s*birth|dob)$/i', $clean)) {
+            return '';
+        }
+        // Excel serial date (e.g. 38426 -> 2005-03-15)
+        if (is_numeric($clean)) {
+            $serial = (float)$clean;
+            if ($serial >= 15000 && $serial <= 65000) {
+                $days = (int)floor($serial);
+                try {
+                    $base = new \DateTimeImmutable('1899-12-30');
+                    return $base->modify("+{$days} days")->format('Y-m-d');
+                } catch (\Throwable $e) {
+                    return $clean;
+                }
+            }
+        }
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $clean)) {
+            return $clean;
+        }
+        $ts = strtotime($clean);
+        if ($ts !== false) {
+            return date('Y-m-d', $ts);
+        }
+        return $clean;
     }
 
     public static function normalizeGenderValue(string $raw): string {
@@ -425,7 +488,12 @@ class RosterImportParser {
             'submission timestamp',
             'lrn (e.g.',
             'contact email (johnleof',
+            'birth date',
+            'birthdate',
+            'place of birth',
             'sex (gender)',
+            'civil status',
+            'contact number',
         ];
         foreach ($bannerPrefixes as $prefix) {
             if (strpos($firstLower, $prefix) === 0 || ($nameLower !== '' && strpos($nameLower, $prefix) === 0)) {

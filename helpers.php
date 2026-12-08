@@ -1431,6 +1431,17 @@ function ensureStudentProfileNameColumns(PDO $pdo): void
     try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN middle_name VARCHAR(100) NULL AFTER first_name"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN last_name VARCHAR(100) NULL AFTER middle_name"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN suffix VARCHAR(20) NULL AFTER last_name"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN age INT NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN place_of_birth VARCHAR(150) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_profiles ADD COLUMN civil_status VARCHAR(50) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_roster_imports ADD COLUMN first_name VARCHAR(100) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_roster_imports ADD COLUMN middle_name VARCHAR(100) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_roster_imports ADD COLUMN last_name VARCHAR(100) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_roster_imports ADD COLUMN dob VARCHAR(20) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_roster_imports ADD COLUMN age INT NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_roster_imports ADD COLUMN place_of_birth VARCHAR(150) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_roster_imports ADD COLUMN gender VARCHAR(30) NULL"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE student_roster_imports ADD COLUMN civil_status VARCHAR(50) NULL"); } catch (Throwable $e) {}
 }
 
 function formatFormalTitleCase(?string $value): string
