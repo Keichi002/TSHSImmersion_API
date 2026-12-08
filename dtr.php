@@ -63,6 +63,8 @@ try {
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN verification_method VARCHAR(50) NOT NULL DEFAULT 'standard'"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN late_reason TEXT NULL AFTER remarks"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN timeout_reason TEXT NULL AFTER late_reason"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN early_leave TINYINT(1) NOT NULL DEFAULT 0"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN early_leave_reason TEXT NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN absence_reason TEXT NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN sync_id VARCHAR(100) NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN photo_data MEDIUMTEXT NULL"); } catch (Throwable $e) {}
@@ -157,6 +159,22 @@ try {
         } else {
             return "{$minutes}m";
         }
+    }
+
+    function extractEarlyLeaveMeta(array $row): array {
+        $reason = trim((string)($row['early_leave_reason'] ?? ''));
+        $isEarly = !empty($row['early_leave']) || $reason !== '';
+        $remarks = (string)($row['remarks'] ?? '');
+        if ($reason === '' && preg_match('/\bEarly Leave:\s*([^|\r\n]+)/i', $remarks, $m)) {
+            $reason = trim($m[1]);
+            $isEarly = true;
+        } elseif (!$isEarly && preg_match('/\bEarly Leave\b/i', $remarks)) {
+            $isEarly = true;
+        }
+        return [
+            'earlyLeave' => $isEarly,
+            'earlyLeaveReason' => $reason !== '' ? $reason : null
+        ];
     }
 
     function lookupStudentDetails(PDO $pdo, string $username, string $studentName): array {
@@ -482,6 +500,7 @@ try {
                     $durationText = calculateDurationText($et - $st);
                 }
             }
+            $earlyMeta = extractEarlyLeaveMeta($r);
 
             return [
                 'id' => (int)$r['id'],
@@ -526,6 +545,10 @@ try {
                 'reason' => $r['late_reason'] ?? null,
                 'timeoutReason' => $r['timeout_reason'] ?? null,
                 'timeout_reason' => $r['timeout_reason'] ?? null,
+                'earlyLeave' => $earlyMeta['earlyLeave'],
+                'early_leave' => $earlyMeta['earlyLeave'] ? 1 : 0,
+                'earlyLeaveReason' => $earlyMeta['earlyLeaveReason'],
+                'early_leave_reason' => $earlyMeta['earlyLeaveReason'],
                 'isAutoTimedOut' => (stripos($r['remarks'] ?? '', 'Auto-timed out (Forgot to Time Out') !== false),
                 'needsTimeoutReason' => (stripos($r['remarks'] ?? '', 'Auto-timed out (Forgot to Time Out') !== false && empty($r['timeout_reason'])),
                 'createdAt' => $r['created_at']
@@ -576,6 +599,7 @@ try {
                         $durationText = calculateDurationText($et - $st);
                     }
                 }
+                $todayEarlyMeta = extractEarlyLeaveMeta($tRow);
                 $todayRecord = [
                     'id' => (int)$tRow['id'],
                     'studentId' => $tRow['student_id'] ? (int)$tRow['student_id'] : 1,
@@ -606,6 +630,8 @@ try {
                     'locationIn' => $tRow['location_in'],
                     'locationOut' => $tRow['location_out'],
                     'verificationMethod' => $tRow['verification_method'] ?? 'standard',
+                    'supervisorStatus' => $tRow['supervisor_status'] ?? 'pending',
+                    'teacherStatus' => $tRow['teacher_status'] ?? 'pending',
                     'status' => ucfirst($tRow['status'] ?? 'Present'),
                     'isTimedIn' => !empty($tRow['time_in']),
                     'isTimedOut' => !empty($tRow['time_out']),
@@ -615,6 +641,10 @@ try {
                     'reason' => $tRow['late_reason'] ?? null,
                     'timeoutReason' => $tRow['timeout_reason'] ?? null,
                     'timeout_reason' => $tRow['timeout_reason'] ?? null,
+                    'earlyLeave' => $todayEarlyMeta['earlyLeave'],
+                    'early_leave' => $todayEarlyMeta['earlyLeave'] ? 1 : 0,
+                    'earlyLeaveReason' => $todayEarlyMeta['earlyLeaveReason'],
+                    'early_leave_reason' => $todayEarlyMeta['earlyLeaveReason'],
                     'isAutoTimedOut' => (stripos($tRow['remarks'] ?? '', 'Auto-timed out (Forgot to Time Out') !== false),
                     'needsTimeoutReason' => (stripos($tRow['remarks'] ?? '', 'Auto-timed out (Forgot to Time Out') !== false && empty($tRow['timeout_reason'])),
                     'createdAt' => $tRow['created_at']
@@ -678,9 +708,11 @@ try {
         $teacherId = $studentInfo['teacher_id'];
         $teacherUsername = $studentInfo['teacher_username'];
 
-        $sessionUser = $_SESSION['user'] ?? null;
-        $actorRole = $sessionUser['role'] ?? 'student';
-        if ($actorRole === 'student') {
+        $action = trim($input['action'] ?? ($_GET['action'] ?? ''));
+        $isTimeOut = ($action === 'timeout' || $action === 'time_out' || !empty($input['timeOut']));
+        $isExistingRecordUpdate = $isTimeOut || in_array($action, ['log_dtr_entry', 'save_dtr_day', 'submit_timeout_reason', 'submit_forgot_timeout_reason'], true);
+
+        if ($actorRole === 'student' && !$isExistingRecordUpdate) {
             $resolvedCompLower = strtolower(trim((string)($studentInfo['company_name'] ?? '')));
             if ($resolvedCompLower === '' || in_array($resolvedCompLower, ['not assigned', 'unassigned', 'none', 'null'], true)) {
                 logAudit($pdo, $username, $studentId, 'BLOCKED_UNDEPLOYED_TIME_IN', 'attendance', null, 'failed', "Undeployed student {$username} attempted attendance recording");
@@ -723,9 +755,6 @@ try {
                 $shiftStartTime = $sTime;
             }
         } catch (Throwable $e) {}
-
-        $action = trim($input['action'] ?? ($_GET['action'] ?? ''));
-        $isTimeOut = ($action === 'timeout' || $action === 'time_out' || !empty($input['timeOut']));
 
         
         
@@ -812,14 +841,32 @@ try {
         }
 
         if ($isTimeOut) {
-            $stmt = $pdo->prepare('
-                SELECT * FROM dtr_records 
-                WHERE ((? > 0 AND student_id = ?) OR LOWER(TRIM(COALESCE(username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(student_name, ""))) = LOWER(TRIM(?)))
-                  AND shift_date = ? AND time_out IS NULL 
-                ORDER BY created_at DESC LIMIT 1
-            ');
-            $stmt->execute([(int)$studentId, (int)$studentId, $username, $studentName, $serverDate]);
-            $record = $stmt->fetch(PDO::FETCH_ASSOC);
+            $record = null;
+            $reqRecId = (int)($input['recordId'] ?? ($input['id'] ?? 0));
+            if ($reqRecId > 0) {
+                $idStmt = $pdo->prepare('SELECT * FROM dtr_records WHERE id = ? AND time_out IS NULL LIMIT 1');
+                $idStmt->execute([$reqRecId]);
+                $cand = $idStmt->fetch(PDO::FETCH_ASSOC);
+                if ($cand) {
+                    $matchesActor = ($studentId && (int)$cand['student_id'] === (int)$studentId)
+                        || (strcasecmp(trim((string)($cand['username'] ?? '')), trim($username)) === 0)
+                        || ($studentName !== '' && strcasecmp(trim((string)($cand['student_name'] ?? '')), trim($studentName)) === 0);
+                    if ($actorRole !== 'student' || $matchesActor) {
+                        $record = $cand;
+                    }
+                }
+            }
+
+            if (!$record) {
+                $stmt = $pdo->prepare('
+                    SELECT * FROM dtr_records 
+                    WHERE ((? > 0 AND student_id = ?) OR LOWER(TRIM(COALESCE(username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(student_name, ""))) = LOWER(TRIM(?)))
+                      AND shift_date = ? AND time_out IS NULL 
+                    ORDER BY created_at DESC LIMIT 1
+                ');
+                $stmt->execute([(int)$studentId, (int)$studentId, $username, $studentName, $serverDate]);
+                $record = $stmt->fetch(PDO::FETCH_ASSOC);
+            }
 
             if (!$record) {
                 $fallbackStmt = $pdo->prepare('
@@ -904,16 +951,20 @@ try {
             $finalStatus = ($record['status'] === 'Late' || $lateHours > 0) ? 'Late' : 'Present';
 
             $earlyLeaveReason = trim($input['earlyLeaveReason'] ?? ($input['early_leave_reason'] ?? ''));
-            $isEarlyLeave = !empty($input['earlyLeave']) || !empty($earlyLeaveReason) || ($serverTime < $shiftEndTime);
-            $methodLabel = ($verificationMethod === 'camera_fallback' || $verificationMethod === 'standard' || $verificationMethod === 'manual') ? 'Fallback' : 'Face Capture';
-            $earlyNote = $earlyLeaveReason ? " | Early Leave: {$earlyLeaveReason}" : ($isEarlyLeave ? " | Early Leave" : "");
+            $isEarlyLeave = !empty($input['earlyLeave']) || $earlyLeaveReason !== '' || ($serverTime < $shiftEndTime);
+            $methodLabel = $isEarlyLeave
+                ? ($verificationMethod === 'early_leave_reason' ? 'Early Leave Form' : (($verificationMethod === 'camera_fallback' || $verificationMethod === 'standard' || $verificationMethod === 'manual') ? 'Fallback' : 'Face Capture'))
+                : (($verificationMethod === 'camera_fallback' || $verificationMethod === 'standard' || $verificationMethod === 'manual') ? 'Fallback' : 'Face Capture');
+            $earlyNote = $earlyLeaveReason !== '' ? " | Early Leave: {$earlyLeaveReason}" : ($isEarlyLeave ? " | Early Leave" : "");
             $completedNote = " | Completed via {$methodLabel} ({$durationText}){$earlyNote}";
 
             $updateStmt = $pdo->prepare('
                 UPDATE dtr_records 
                 SET time_out = ?, am_time_out = COALESCE(?, am_time_out), pm_time_out = COALESCE(?, pm_time_out),
                     total_duration = ?, hours_rendered = ?, location_out = ?, 
-                    verification_method = ?, status = ?, teacher_id = COALESCE(?, teacher_id), teacher_username = COALESCE(?, teacher_username),
+                    verification_method = ?, status = ?,
+                    early_leave = ?, early_leave_reason = COALESCE(?, early_leave_reason),
+                    teacher_id = COALESCE(?, teacher_id), teacher_username = COALESCE(?, teacher_username),
                     remarks = CONCAT(COALESCE(remarks, ""), ?)
                 WHERE id = ?
             ');
@@ -926,23 +977,29 @@ try {
                 $locationOut,
                 $verificationMethod,
                 $finalStatus,
+                $isEarlyLeave ? 1 : 0,
+                $earlyLeaveReason !== '' ? $earlyLeaveReason : null,
                 $teacherId,
                 $teacherUsername,
                 $completedNote,
                 (int)$record['id']
             ]);
 
-            logAudit($pdo, $username, $studentId, 'TIME_OUT', 'attendance', (int)$record['id'], 'success', "Student timed out at {$serverTimeFormatted} via Face ID Facial Recognition (Duration: {$durationText})");
+            logAudit($pdo, $username, $studentId, $isEarlyLeave ? 'EARLY_LEAVE_TIME_OUT' : 'TIME_OUT', 'attendance', (int)$record['id'], 'success', "Student timed out at {$serverTimeFormatted} ({$methodLabel}, Duration: {$durationText})");
 
-            // Dispatch Shift Completed notifications to Teacher and Supervisor
+            // Dispatch Shift Completed / Early Leave notifications to Teacher and Supervisor
+            $notifTitleTeacher = $isEarlyLeave ? 'Early Leave Recorded' : 'Shift Completed';
+            $notifMsgTeacher = $isEarlyLeave
+                ? "{$studentName} closed shift early at {$serverTimeFormatted} (Rendered: {$hoursRendered} hrs" . ($earlyLeaveReason !== '' ? ", Reason: {$earlyLeaveReason}" : '') . ") — awaiting verification."
+                : "{$studentName} timed out at {$serverTimeFormatted} (Rendered: {$hoursRendered} hrs, Duration: {$durationText}).";
             if ($teacherUsername) {
                 createNotification(
                     $pdo,
                     $teacherUsername,
                     'teacher',
-                    'dtr_shift_completed',
-                    'Shift Completed',
-                    "{$studentName} timed out at {$serverTimeFormatted} (Rendered: {$hoursRendered} hrs, Duration: {$durationText}).",
+                    $isEarlyLeave ? 'dtr_early_leave' : 'dtr_shift_completed',
+                    $notifTitleTeacher,
+                    $notifMsgTeacher,
                     (int)$record['id']
                 );
             }
@@ -963,9 +1020,11 @@ try {
                         $pdo,
                         $supUser,
                         'supervisor',
-                        'dtr_shift_completed',
-                        'Intern Shift Completed',
-                        "Intern {$studentName} timed out at {$serverTimeFormatted} ({$hoursRendered} hrs rendered, awaiting verification).",
+                        $isEarlyLeave ? 'dtr_early_leave' : 'dtr_shift_completed',
+                        $isEarlyLeave ? 'Intern Early Leave — Verification Required' : 'Intern Shift Completed',
+                        $isEarlyLeave
+                            ? "Intern {$studentName} timed out early at {$serverTimeFormatted} ({$hoursRendered} hrs rendered" . ($earlyLeaveReason !== '' ? ", Reason: {$earlyLeaveReason}" : '') . "). Awaiting verification."
+                            : "Intern {$studentName} timed out at {$serverTimeFormatted} ({$hoursRendered} hrs rendered, awaiting verification).",
                         (int)$record['id']
                     );
                 }
@@ -986,8 +1045,13 @@ try {
                 'verificationMethod' => $verificationMethod,
                 'teacherId' => $teacherId,
                 'teacherUsername' => $teacherUsername,
-                'status' => 'Present',
-                'message' => "Time out recorded at {$serverTimeFormatted} via Face Capture. Total duration: {$durationText}."
+                'teacherStatus' => $record['teacher_status'] ?? 'pending',
+                'supervisorStatus' => $record['supervisor_status'] ?? 'pending',
+                'earlyLeave' => (bool)$isEarlyLeave,
+                'earlyLeaveReason' => $earlyLeaveReason !== '' ? $earlyLeaveReason : null,
+                'remarks' => trim((string)($record['remarks'] ?? '') . $completedNote),
+                'status' => $finalStatus,
+                'message' => ($isEarlyLeave ? "Early leave recorded at {$serverTimeFormatted}." : "Time out recorded at {$serverTimeFormatted} via Face Capture.") . " Total duration: {$durationText}."
             ]);
         }
 
@@ -1269,6 +1333,9 @@ try {
         jsonSuccess([
             'id' => $id,
             'updated' => true,
+            'teacherStatus' => $teacherStatus ?? ($record['teacher_status'] ?? 'pending'),
+            'supervisorStatus' => $supervisorStatus ?? ($record['supervisor_status'] ?? 'pending'),
+            'status' => $status !== null ? ucfirst($status) : ($record['status'] ?? 'Present'),
             'message' => 'Attendance record updated successfully.'
         ]);
     }
