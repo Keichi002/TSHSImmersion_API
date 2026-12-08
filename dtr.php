@@ -270,7 +270,7 @@ try {
             $isMonitorDtrActor = $tCtx['isMonitor'];
 
             if ($isMonitorDtrActor) {
-                [$spAssignCond, $spAssignParams] = buildStudentMonitorScopeSql('student_profiles', $tCtx);
+                [$spAssignCond, $spAssignParams] = buildStudentMonitorScopeSql('student_profiles', $tCtx, $pdo);
                 $conditions[] = "(
                     dtr_records.student_id IN (
                         SELECT id FROM student_profiles WHERE {$spAssignCond}
@@ -294,15 +294,19 @@ try {
                 );
             } else {
                 $sectionCondSql = '(? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
+                [$monFallbackSql, $monFallbackParams] = buildStudentMonitorScopeSql('student_profiles', $tCtx, $pdo);
 
-                $spAssignCond = '
+                $spAssignCond = "
                     (teacher_id = ? AND ? > 0)
-                    OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                    OR (monitor_id = ? AND ? > 0)
-                    OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?)))
-                    OR ' . $sectionCondSql;
+                    OR (teacher_username IS NOT NULL AND teacher_username != \"\" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
+                    OR ({$monFallbackSql})
+                    OR {$sectionCondSql}";
 
-                $spAssignParams = [$teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack];
+                $spAssignParams = array_merge(
+                    [$teacherId, $teacherId, $teacherUser],
+                    $monFallbackParams,
+                    [$tSection, $tSection, $tTrack, $tTrack, $tTrack]
+                );
 
                 $conditions[] = "(
                     dtr_records.teacher_id = ? 

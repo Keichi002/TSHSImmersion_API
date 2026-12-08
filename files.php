@@ -152,7 +152,7 @@ try {
         if ($teacherId > 0 || $teacherUser !== '') {
             $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser);
             if ($tCtx['isMonitor']) {
-                [$monSql, $monParams] = buildStudentMonitorScopeSql('student_profiles', $tCtx);
+                [$monSql, $monParams] = buildStudentMonitorScopeSql('student_profiles', $tCtx, $pdo);
                 $conditions[] = "(
                     files.student_id IN (SELECT id FROM student_profiles WHERE {$monSql})
                     OR files.user_id IN (SELECT email FROM student_profiles WHERE {$monSql})
@@ -161,21 +161,24 @@ try {
                 )";
                 $params = array_merge($params, $monParams, $monParams, $monParams, $monParams);
             } else {
-                $conditions[] = '(
+                [$monFallbackSql, $monFallbackParams] = buildStudentMonitorScopeSql('student_profiles', $tCtx, $pdo);
+                $spTeacherPred = "((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, \"\"))) = LOWER(TRIM(?)) OR ({$monFallbackSql}))";
+                $spTeacherParams = array_merge([$teacherId, $teacherId, $teacherUser], $monFallbackParams);
+                $conditions[] = "(
                     files.teacher_id = ? 
-                    OR (files.teacher_username = ? AND files.teacher_username != "")
-                    OR files.student_id IN (SELECT id FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
-                    OR files.user_id IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
-                    OR files.user_id IN (SELECT full_name FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))
-                    OR files.user_id IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (monitor_id = ? AND ? > 0) OR (monitor_username IS NOT NULL AND monitor_username != "" AND LOWER(TRIM(monitor_username)) = LOWER(TRIM(?))))))
-                )';
-                array_push(
+                    OR (files.teacher_username = ? AND files.teacher_username != \"\")
+                    OR files.student_id IN (SELECT id FROM student_profiles WHERE {$spTeacherPred})
+                    OR files.user_id IN (SELECT email FROM student_profiles WHERE {$spTeacherPred})
+                    OR files.user_id IN (SELECT full_name FROM student_profiles WHERE {$spTeacherPred})
+                    OR files.user_id IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ({$spTeacherPred})))
+                )";
+                $params = array_merge(
                     $params,
-                    $teacherId, $teacherUser,
-                    $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
-                    $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
-                    $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser,
-                    $teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser
+                    [$teacherId, $teacherUser],
+                    $spTeacherParams,
+                    $spTeacherParams,
+                    $spTeacherParams,
+                    $spTeacherParams
                 );
             }
         }

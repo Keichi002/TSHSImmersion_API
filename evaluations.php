@@ -75,7 +75,7 @@ try {
         if ($teacherId > 0 || $teacherUser !== '') {
             $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser);
             if ($tCtx['isMonitor']) {
-                [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $tCtx);
+                [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $tCtx, $pdo);
                 $conditions[] = "(
                     username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles sp WHERE sp.user_id IS NOT NULL AND ({$monSql})))
                     OR username IN (SELECT email FROM student_profiles sp WHERE sp.email IS NOT NULL AND sp.email != '' AND ({$monSql}))
@@ -83,8 +83,9 @@ try {
                 )";
                 $params = array_merge($params, $monParams, $monParams, $monParams);
             } else {
-                $spTeacherPred = '((sp.teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR (sp.monitor_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)))';
-                $spParams = [$teacherId, $teacherId, $teacherUser, $teacherId, $teacherId, $teacherUser];
+                [$monFallbackSql, $monFallbackParams] = buildStudentMonitorScopeSql('sp', $tCtx, $pdo);
+                $spTeacherPred = "((sp.teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(sp.teacher_username, \"\"))) = LOWER(TRIM(?)) OR ({$monFallbackSql}))";
+                $spParams = array_merge([$teacherId, $teacherId, $teacherUser], $monFallbackParams);
                 $conditions[] = "(
                     username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles sp WHERE sp.user_id IS NOT NULL AND {$spTeacherPred}))
                     OR username IN (SELECT email FROM student_profiles sp WHERE sp.email IS NOT NULL AND sp.email != '' AND {$spTeacherPred})

@@ -283,6 +283,8 @@ try {
                     }
                 } catch (Throwable $e) {}
 
+                $hydratedMe = hydrateStudentEffectiveMonitors($pdo, [$row]);
+                $row = $hydratedMe[0] ?? $row;
                 $enrichedMe = attachEvaluationEligibilityToStudentRows($pdo, [$row]);
                 $row = $enrichedMe[0] ?? $row;
             }
@@ -409,6 +411,7 @@ try {
             $stmt->execute($whereParams);
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if ($row) {
+                $row = hydrateStudentEffectiveMonitors($pdo, [$row])[0] ?? $row;
                 $enrichedRows = attachEvaluationEligibilityToStudentRows($pdo, [$row]);
                 jsonSuccess($enrichedRows);
             } else {
@@ -451,7 +454,7 @@ try {
             $requestedScope = strtolower(trim((string)($_GET['scope'] ?? ($_GET['view'] ?? ''))));
 
             if ($isStrictMonitorRole) {
-                [$monScopeSql, $monScopeParams] = buildStudentMonitorScopeSql('sp', $targetTeacherCtx);
+                [$monScopeSql, $monScopeParams] = buildStudentMonitorScopeSql('sp', $targetTeacherCtx, $pdo);
                 $stmt = $pdo->prepare($enrichedSelect . "
                     WHERE {$monScopeSql}
                     AND (sp.full_name != ? OR ? = \"\")
@@ -460,16 +463,17 @@ try {
                 ");
                 $execParams = array_merge($monScopeParams, [$teacherName, $teacherName]);
                 $stmt->execute($execParams);
-                $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
                 jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
             }
 
             $sectionMatchSql = '(? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
+            [$monFallbackSql, $monFallbackParams] = buildStudentMonitorScopeSql('sp', $targetTeacherCtx, $pdo);
 
             $monitoringScopeExtraSql = '';
             $monitoringScopeExtraParams = [];
             if ($requestedScope === 'monitoring') {
-                [$advMonSql, $monitoringScopeExtraParams] = buildMonitoringTabAdviserFilterSql('sp', $targetTeacherCtx);
+                [$advMonSql, $monitoringScopeExtraParams] = buildMonitoringTabAdviserFilterSql('sp', $targetTeacherCtx, $pdo);
                 $monitoringScopeExtraSql = " AND {$advMonSql}";
             }
 
@@ -478,9 +482,7 @@ try {
                     (sp.teacher_id = ? AND sp.teacher_id > 0) 
                     OR (sp.teacher_username = ? AND sp.teacher_username != \"\")
                     OR (? != \"\" AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
-                    OR (sp.monitor_id = ? AND sp.monitor_id > 0)
-                    OR (? != \"\" AND LOWER(TRIM(COALESCE(sp.monitor_username, \"\"))) = LOWER(TRIM(?)))
-                    OR (? != \"\" AND LOWER(TRIM(COALESCE(sp.monitor_name, \"\"))) LIKE LOWER(TRIM(?)))
+                    OR ({$monFallbackSql})
                     OR {$sectionMatchSql}
                 )
                 {$monitoringScopeExtraSql}
@@ -488,26 +490,27 @@ try {
                 GROUP BY sp.id
                 ORDER BY sp.full_name ASC
             ");
-            $execParams = [
-                $teacherId,
-                $teacherUser,
-                $teacherName,
-                "%{$teacherName}%",
-                $teacherName,
-                $teacherId,
-                $teacherUser,
-                $teacherUser,
-                $teacherName,
-                "%{$teacherName}%",
-                $teacherSection,
-                $teacherSection,
-                $teacherTrack,
-                $teacherTrack,
-                $teacherTrack
-            ];
-            $execParams = array_merge($execParams, $monitoringScopeExtraParams, [$teacherName, $teacherName]);
+            $execParams = array_merge(
+                [
+                    $teacherId,
+                    $teacherUser,
+                    $teacherName,
+                    "%{$teacherName}%",
+                    $teacherName,
+                ],
+                $monFallbackParams,
+                [
+                    $teacherSection,
+                    $teacherSection,
+                    $teacherTrack,
+                    $teacherTrack,
+                    $teacherTrack,
+                ],
+                $monitoringScopeExtraParams,
+                [$teacherName, $teacherName]
+            );
             $stmt->execute($execParams);
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
             jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
         }
 
@@ -562,7 +565,7 @@ try {
                 ORDER BY sp.full_name ASC
             ');
             $stmt->execute($supParams);
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
             jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
         }
 
@@ -574,7 +577,7 @@ try {
                 ORDER BY sp.full_name ASC
             ');
             $stmt->execute([$company, "%{$company}%"]);
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
             jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
         }
 
@@ -606,7 +609,7 @@ try {
 
         $stmt = $pdo->prepare($query);
         $stmt->execute($params);
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
         jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
     }
 
@@ -1364,10 +1367,10 @@ try {
             $monitorName = $monitor['name'] ?? '';
             $hasSupervisorField = true;
             $hasMonitorField = true;
-        } elseif ($effectiveRole !== 'student' && $hasCompanyField && isMeaningfulAssignmentValue($company) && strcasecmp($company, trim((string)($existing['company_assignment'] ?? ''))) !== 0) {
+        } elseif ($effectiveRole !== 'student' && $hasCompanyField && isMeaningfulAssignmentValue($company) && (strcasecmp($company, trim((string)($existing['company_assignment'] ?? ''))) !== 0 || (empty($existing['monitor_id']) && trim((string)($existing['monitor_username'] ?? '')) === ''))) {
             $existingSupOk = !empty($existing['supervisor_id']) || isMeaningfulAssignmentValue($existing['supervisor_username'] ?? '') || isMeaningfulAssignmentValue($existing['supervisor_name'] ?? '');
             $effectiveSupOk = $hasSupervisorField ? $supervisor['assigned'] : $existingSupOk;
-            if (!$effectiveSupOk) {
+            if (!$effectiveSupOk && strcasecmp($company, trim((string)($existing['company_assignment'] ?? ''))) !== 0) {
                 jsonError('Please select a workplace supervisor before deploying the student.', 400);
             }
             $monitor = resolveCompanyDeploymentMonitor($pdo, $company, $hasMonitorField ? $monitor : [], $input);

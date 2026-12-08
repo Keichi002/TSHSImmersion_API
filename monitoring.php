@@ -45,13 +45,14 @@ try {
     }
     if (!empty($teacherUsername)) {
         if (!empty($callerCtx['isMonitor'])) {
-            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerCtx);
+            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerCtx, $pdo);
             $stWhere .= " AND {$monSql}";
             $stParams = array_merge($stParams, $monParams);
         } else {
-            $stWhere .= " AND (sp.teacher_username = ? OR sp.monitor_username = ?)";
-            $stParams[] = $teacherUsername;
-            $stParams[] = $teacherUsername;
+            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerCtx, $pdo);
+            [$advMonSql, $advMonParams] = buildMonitoringTabAdviserFilterSql('sp', $callerCtx, $pdo);
+            $stWhere .= " AND ((LOWER(TRIM(COALESCE(sp.teacher_username, ''))) = LOWER(TRIM(?)) AND {$advMonSql}) OR ({$monSql}))";
+            $stParams = array_merge($stParams, [$teacherUsername], $advMonParams, $monParams);
         }
     }
 
@@ -127,10 +128,18 @@ try {
 
     $teachStmt = $pdo->query("
         SELECT u.id, u.full_name as teacher_name, u.username as teacher_username, u.sub_role,
-               COUNT(sp.id) as student_count
+               COUNT(DISTINCT sp.id) as student_count
         FROM users u
-        LEFT JOIN student_profiles sp ON (sp.teacher_username = u.username OR sp.monitor_username = u.username) AND sp.status = 'active'
-        WHERE u.role = 'teacher'
+        LEFT JOIN student_profiles sp ON (
+            (LOWER(TRIM(COALESCE(sp.monitor_username, ''))) = LOWER(TRIM(u.username)) OR (sp.monitor_id IS NOT NULL AND sp.monitor_id = u.id))
+            OR (
+                LOWER(TRIM(COALESCE(sp.teacher_username, ''))) = LOWER(TRIM(u.username))
+                AND (sp.monitor_id IS NULL OR sp.monitor_id = 0)
+                AND TRIM(COALESCE(sp.monitor_username, '')) = ''
+                AND TRIM(COALESCE(sp.monitor_name, '')) = ''
+            )
+        ) AND sp.status = 'active'
+        WHERE (u.role IN ('teacher', 'monitor', 'adviser') OR u.sub_role = 'monitor')
         GROUP BY u.id
         ORDER BY u.full_name ASC
     ");

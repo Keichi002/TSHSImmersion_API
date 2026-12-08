@@ -80,18 +80,19 @@ try {
             $teacherUser = trim($_GET['teacher_username'] ?? ($_GET['teacher'] ?? ''));
             $companyName = trim($_GET['company'] ?? ($_GET['company_name'] ?? ''));
 
-            $applyTeacherScope = static function (string &$q, array &$params, string $spAlias = 'sp') use ($isTeacherScope, $callerUser, $callerId, $adviserSection, $adviserTrack, $callerMonitorCtx): void {
+            $applyTeacherScope = static function (string &$q, array &$params, string $spAlias = 'sp') use ($pdo, $isTeacherScope, $callerUser, $callerId, $adviserSection, $adviserTrack, $callerMonitorCtx): void {
                 if (!$isTeacherScope || ($callerUser === '' && $callerId <= 0)) return;
                 if (!empty($callerMonitorCtx['isMonitor'])) {
-                    [$monSql, $monParams] = buildStudentMonitorScopeSql($spAlias, $callerMonitorCtx);
+                    [$monSql, $monParams] = buildStudentMonitorScopeSql($spAlias, $callerMonitorCtx, $pdo);
                     $q .= " AND {$monSql}";
                     foreach ($monParams as $mp) $params[] = $mp;
                     return;
                 }
+                [$monFallbackSql, $monFallbackParams] = buildStudentMonitorScopeSql($spAlias, $callerMonitorCtx, $pdo);
                 if ($adviserSection !== '') {
-                    $q .= " AND ({$spAlias}.teacher_username = ? OR {$spAlias}.monitor_username = ? OR (? > 0 AND {$spAlias}.teacher_id = ?) OR (LOWER(TRIM({$spAlias}.section)) = LOWER(TRIM(?)) AND (? = '' OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM({$spAlias}.strand), ''), TRIM({$spAlias}.track), '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')) OR LOWER(REPLACE(TRIM(COALESCE({$spAlias}.track, '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')))))";
+                    $q .= " AND ({$spAlias}.teacher_username = ? OR ({$monFallbackSql}) OR (? > 0 AND {$spAlias}.teacher_id = ?) OR (LOWER(TRIM({$spAlias}.section)) = LOWER(TRIM(?)) AND (? = '' OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM({$spAlias}.strand), ''), TRIM({$spAlias}.track), '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')) OR LOWER(REPLACE(TRIM(COALESCE({$spAlias}.track, '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')))))";
                     $params[] = $callerUser;
-                    $params[] = $callerUser;
+                    foreach ($monFallbackParams as $mp) $params[] = $mp;
                     $params[] = $callerId;
                     $params[] = $callerId;
                     $params[] = $adviserSection;
@@ -99,9 +100,9 @@ try {
                     $params[] = $adviserTrack;
                     $params[] = $adviserTrack;
                 } else {
-                    $q .= " AND ({$spAlias}.teacher_username = ? OR {$spAlias}.monitor_username = ? OR (? > 0 AND {$spAlias}.teacher_id = ?))";
+                    $q .= " AND ({$spAlias}.teacher_username = ? OR ({$monFallbackSql}) OR (? > 0 AND {$spAlias}.teacher_id = ?))";
                     $params[] = $callerUser;
-                    $params[] = $callerUser;
+                    foreach ($monFallbackParams as $mp) $params[] = $mp;
                     $params[] = $callerId;
                     $params[] = $callerId;
                 }
@@ -172,14 +173,22 @@ try {
                 case 'teacher_monitoring': {
                     $q = '
                         SELECT u.id AS teacher_id, u.full_name AS teacher_name, u.username AS teacher_username,
-                               u.sub_role,
+                               u.role, u.sub_role,
                                COUNT(DISTINCT sp.id) AS student_count,
                                GROUP_CONCAT(DISTINCT CONCAT(sp.full_name, \' (\', COALESCE(sp.section, \'\'), \')\') ORDER BY sp.full_name SEPARATOR \' | \') AS students_list,
                                GROUP_CONCAT(DISTINCT sp.section ORDER BY sp.section SEPARATOR \', \') AS sections,
                                GROUP_CONCAT(DISTINCT COALESCE(sp.track, sp.strand) ORDER BY sp.track SEPARATOR \', \') AS strands
                         FROM users u
-                        LEFT JOIN student_profiles sp ON (sp.teacher_username = u.username OR sp.monitor_username = u.username) AND sp.status = \'active\'
-                        WHERE u.role = \'teacher\'
+                        LEFT JOIN student_profiles sp ON (
+                            (LOWER(TRIM(COALESCE(sp.monitor_username, \'\'))) = LOWER(TRIM(u.username)) OR (sp.monitor_id IS NOT NULL AND sp.monitor_id = u.id))
+                            OR (
+                                LOWER(TRIM(COALESCE(sp.teacher_username, \'\'))) = LOWER(TRIM(u.username))
+                                AND (sp.monitor_id IS NULL OR sp.monitor_id = 0)
+                                AND TRIM(COALESCE(sp.monitor_username, \'\')) = \'\'
+                                AND TRIM(COALESCE(sp.monitor_name, \'\')) = \'\'
+                            )
+                        ) AND sp.status = \'active\'
+                        WHERE (u.role IN (\'teacher\', \'monitor\', \'adviser\') OR u.sub_role = \'monitor\')
                     ';
                     $params = [];
                     if ($teacherUser) { $q .= ' AND u.username = ?'; $params[] = $teacherUser; }
@@ -275,15 +284,22 @@ try {
                     if ($companyName){ $q .= ' AND d.company_name LIKE ?'; $params[] = "%{$companyName}%"; }
                     if ($isTeacherScope && ($callerUser !== '' || $callerId > 0)) {
                         if (!empty($callerMonitorCtx['isMonitor'])) {
-                            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerMonitorCtx);
+                            [$monSql, $monParams] = buildStudentMonitorScopeSql('sp', $callerMonitorCtx, $pdo);
                             $q .= " AND {$monSql}";
                             foreach ($monParams as $mp) $params[] = $mp;
-                        } elseif ($adviserSection !== '') {
-                            $q .= ' AND (LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND sp.teacher_id = ?) OR (LOWER(TRIM(COALESCE(NULLIF(d.section, ""), sp.section))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))))';
-                            $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $adviserSection; $params[] = $adviserTrack; $params[] = $adviserTrack; $params[] = $adviserTrack;
                         } else {
-                            $q .= ' AND (LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND sp.teacher_id = ?))';
-                            $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId;
+                            [$monFallbackSql, $monFallbackParams] = buildStudentMonitorScopeSql('sp', $callerMonitorCtx, $pdo);
+                            if ($adviserSection !== '') {
+                                $q .= " AND (LOWER(TRIM(COALESCE(d.teacher_username, \"\"))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, \"\"))) = LOWER(TRIM(?)) OR ({$monFallbackSql}) OR (? > 0 AND sp.teacher_id = ?) OR (LOWER(TRIM(COALESCE(NULLIF(d.section, \"\"), sp.section))) = LOWER(TRIM(?)) AND (? = \"\" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), \"\"), TRIM(sp.track), \"\")), \" \", \"\")) = LOWER(REPLACE(TRIM(?), \" \", \"\")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, \"\")), \" \", \"\")) = LOWER(REPLACE(TRIM(?), \" \", \"\")))))";
+                                $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser;
+                                foreach ($monFallbackParams as $mp) $params[] = $mp;
+                                $params[] = $callerId; $params[] = $callerId; $params[] = $adviserSection; $params[] = $adviserTrack; $params[] = $adviserTrack; $params[] = $adviserTrack;
+                            } else {
+                                $q .= " AND (LOWER(TRIM(COALESCE(d.teacher_username, \"\"))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, \"\"))) = LOWER(TRIM(?)) OR ({$monFallbackSql}) OR (? > 0 AND sp.teacher_id = ?))";
+                                $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser;
+                                foreach ($monFallbackParams as $mp) $params[] = $mp;
+                                $params[] = $callerId; $params[] = $callerId;
+                            }
                         }
                     } elseif ($teacherUser) {
                         $q .= ' AND LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?))'; $params[] = $teacherUser;
@@ -577,18 +593,17 @@ try {
         if ($teacherId > 0 || $teacherUser2 !== '') {
             $tCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser2, $sessionUser);
             if ($tCtx['isMonitor']) {
-                [$tPred, $tSubParams] = buildStudentMonitorScopeSql('sp2', $tCtx);
+                [$tPred, $tSubParams] = buildStudentMonitorScopeSql('sp2', $tCtx, $pdo);
             } else {
-                $tSubWhere = [];
-                $tSubParams = [];
+                [$monFallbackSql, $monFallbackParams] = buildStudentMonitorScopeSql('sp2', $tCtx, $pdo);
+                $tSubWhere = [$monFallbackSql];
+                $tSubParams = $monFallbackParams;
                 if ($teacherId > 0) {
-                    $tSubWhere[] = 'sp2.teacher_id = ? OR sp2.monitor_id = ?';
-                    $tSubParams[] = $teacherId;
+                    $tSubWhere[] = 'sp2.teacher_id = ?';
                     $tSubParams[] = $teacherId;
                 }
                 if ($teacherUser2 !== '') {
-                    $tSubWhere[] = 'LOWER(TRIM(sp2.teacher_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(sp2.monitor_username)) = LOWER(TRIM(?))';
-                    $tSubParams[] = $teacherUser2;
+                    $tSubWhere[] = 'LOWER(TRIM(sp2.teacher_username)) = LOWER(TRIM(?))';
                     $tSubParams[] = $teacherUser2;
                 }
                 $adviserSection = $tCtx['section'];

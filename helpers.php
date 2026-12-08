@@ -2201,7 +2201,8 @@ function normalizeCompanyCompareKey(?string $value): string
 {
     $decoded = html_entity_decode(trim((string) ($value ?? '')), ENT_QUOTES | ENT_HTML5, 'UTF-8');
     $collapsed = preg_replace('/\s+/u', ' ', trim($decoded)) ?? trim($decoded);
-    return strtolower($collapsed);
+    $alnum = preg_replace('/[^a-z0-9]/', '', strtolower($collapsed));
+    return ($alnum !== null && $alnum !== '') ? $alnum : strtolower($collapsed);
 }
 
 /**
@@ -3081,15 +3082,234 @@ function resolveTeacherMonitorContext(PDO $pdo, int $teacherId = 0, string $teac
 }
 
 /**
+ * Expand normalized company keys into exact DB company_assignment / partner names so
+ * whitespace or punctuation differences still match reliably in SQL IN (...) clauses.
+ */
+function expandCompanyNamesByKeys(PDO $pdo, array $companyKeys, array $seedNames = []): array
+{
+    $keySet = [];
+    foreach ($companyKeys as $k) {
+        if ($k !== '') {
+            $keySet[$k] = true;
+        }
+    }
+    if (empty($keySet)) {
+        return [];
+    }
+
+    $variants = [];
+    $addIfMatch = static function (string $raw) use (&$variants, $keySet): void {
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return;
+        }
+        $k = normalizeCompanyCompareKey($trimmed);
+        if ($k !== '' && isset($keySet[$k])) {
+            $variants[strtolower($trimmed)] = strtolower($trimmed);
+        }
+    };
+
+    foreach ($seedNames as $seed) {
+        $addIfMatch((string) $seed);
+    }
+
+    try {
+        foreach ($pdo->query("SELECT DISTINCT company_name FROM partners WHERE company_name IS NOT NULL AND TRIM(company_name) != ''")->fetchAll(PDO::FETCH_COLUMN) as $cn) {
+            $addIfMatch((string) $cn);
+        }
+    } catch (Throwable $e) {}
+
+    try {
+        foreach ($pdo->query("SELECT DISTINCT company_assignment FROM student_profiles WHERE company_assignment IS NOT NULL AND TRIM(company_assignment) != ''")->fetchAll(PDO::FETCH_COLUMN) as $ca) {
+            $addIfMatch((string) $ca);
+        }
+    } catch (Throwable $e) {}
+
+    return array_values($variants);
+}
+
+/**
+ * Collect lowercase DB company names actively monitored by users other than `$ctx`,
+ * so adviser-only views exclude students placed at a partner company owned by a monitor.
+ */
+function findOtherMonitorsCompanyNames(PDO $pdo, array $ctx): array
+{
+    $selfId = (int) ($ctx['id'] ?? 0);
+    $selfUser = strtolower(trim((string) ($ctx['username'] ?? '')));
+    $selfKeys = array_flip(is_array($ctx['companyKeys'] ?? null) ? $ctx['companyKeys'] : []);
+    $otherKeys = [];
+
+    try {
+        $stmt = $pdo->query("
+            SELECT id, username, company_assignment
+            FROM users
+            WHERE (
+                LOWER(TRIM(COALESCE(role, ''))) IN ('teacher', 'adviser', 'monitor', 'teacher_monitor', 'teacher monitor', 'teacher_adviser', 'teacher adviser')
+                OR LOWER(TRIM(COALESCE(sub_role, ''))) = 'monitor'
+            )
+              AND LOWER(TRIM(COALESCE(status, 'active'))) = 'active'
+              AND company_assignment IS NOT NULL
+              AND TRIM(company_assignment) != ''
+        ");
+        foreach ($stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [] as $row) {
+            $rowId = (int) ($row['id'] ?? 0);
+            $rowUser = strtolower(trim((string) ($row['username'] ?? '')));
+            if (($selfId > 0 && $rowId === $selfId) || ($selfUser !== '' && $rowUser === $selfUser)) {
+                continue;
+            }
+            foreach (parseCompanyAssignmentList((string) ($row['company_assignment'] ?? '')) as $comp) {
+                $k = normalizeCompanyCompareKey($comp);
+                if ($k !== '' && !isset($selfKeys[$k])) {
+                    $otherKeys[$k] = $k;
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        return [];
+    }
+
+    if (empty($otherKeys)) {
+        return [];
+    }
+
+    return expandCompanyNamesByKeys($pdo, array_values($otherKeys));
+}
+
+/**
+ * Hydrate effective monitor metadata (`monitor_id`, `monitor_username`, `monitor_name`)
+ * on fetched student rows using linked `student_assignments` or active company monitors.
+ */
+function hydrateStudentEffectiveMonitors(PDO $pdo, array $rows): array
+{
+    if (empty($rows)) {
+        return $rows;
+    }
+
+    $monitorsByKey = [];
+    $monitorsById = [];
+    $monitorsByUsername = [];
+    try {
+        $mStmt = $pdo->query("
+            SELECT id, username, full_name, role, sub_role, company_assignment
+            FROM users
+            WHERE (
+                LOWER(TRIM(COALESCE(role, ''))) IN ('teacher', 'adviser', 'monitor', 'teacher_monitor', 'teacher monitor', 'teacher_adviser', 'teacher adviser')
+                OR LOWER(TRIM(COALESCE(sub_role, ''))) = 'monitor'
+            )
+              AND LOWER(TRIM(COALESCE(status, 'active'))) = 'active'
+            ORDER BY id ASC
+        ");
+        foreach ($mStmt ? $mStmt->fetchAll(PDO::FETCH_ASSOC) : [] as $mRow) {
+            $mId = (int) ($mRow['id'] ?? 0);
+            $mUser = trim((string) ($mRow['username'] ?? ''));
+            $mName = trim((string) ($mRow['full_name'] ?? '')) ?: $mUser;
+            $monInfo = ['id' => $mId ?: null, 'username' => $mUser, 'name' => $mName];
+            if ($mId > 0) {
+                $monitorsById[$mId] = $monInfo;
+            }
+            if ($mUser !== '') {
+                $monitorsByUsername[strtolower($mUser)] = $monInfo;
+            }
+            foreach (parseCompanyAssignmentList((string) ($mRow['company_assignment'] ?? '')) as $comp) {
+                $k = normalizeCompanyCompareKey($comp);
+                if ($k !== '' && !isset($monitorsByKey[$k])) {
+                    $monitorsByKey[$k] = $monInfo;
+                }
+            }
+        }
+    } catch (Throwable $e) {}
+
+    $saByStudentId = [];
+    $missingIds = [];
+    foreach ($rows as $r) {
+        $spId = (int) ($r['id'] ?? 0);
+        $hasDirectMon = ((int) ($r['monitor_id'] ?? 0) > 0)
+            || trim((string) ($r['monitor_username'] ?? '')) !== ''
+            || trim((string) ($r['monitor_name'] ?? '')) !== '';
+        if ($spId > 0 && !$hasDirectMon) {
+            $missingIds[$spId] = $spId;
+        }
+    }
+    if (!empty($missingIds)) {
+        try {
+            $ph = implode(',', array_fill(0, count($missingIds), '?'));
+            $saStmt = $pdo->prepare("
+                SELECT sa.student_id, sa.monitor_id, sa.monitor_username, u.full_name AS monitor_full_name
+                FROM student_assignments sa
+                LEFT JOIN users u ON u.id = sa.monitor_id
+                WHERE sa.student_id IN ({$ph})
+                  AND COALESCE(sa.status, 'assigned') != 'withdrawn'
+                ORDER BY sa.id DESC
+            ");
+            $saStmt->execute(array_values($missingIds));
+            foreach ($saStmt->fetchAll(PDO::FETCH_ASSOC) as $saRow) {
+                $sid = (int) ($saRow['student_id'] ?? 0);
+                if ($sid > 0 && !isset($saByStudentId[$sid])) {
+                    $saByStudentId[$sid] = $saRow;
+                }
+            }
+        } catch (Throwable $e) {}
+    }
+
+    foreach ($rows as &$r) {
+        $mId = (int) ($r['monitor_id'] ?? 0);
+        $mUser = trim((string) ($r['monitor_username'] ?? ''));
+        $mName = trim((string) ($r['monitor_name'] ?? ''));
+
+        if ($mId <= 0 && $mUser === '' && $mName === '') {
+            $spId = (int) ($r['id'] ?? 0);
+            $saRow = $spId > 0 ? ($saByStudentId[$spId] ?? null) : null;
+            if ($saRow && (!empty($saRow['monitor_id']) || trim((string) ($saRow['monitor_username'] ?? '')) !== '')) {
+                $mId = (int) ($saRow['monitor_id'] ?? 0);
+                $mUser = trim((string) ($saRow['monitor_username'] ?? ''));
+                $mName = trim((string) ($saRow['monitor_full_name'] ?? ''));
+            } else {
+                $rawComp = trim((string) ($r['company_assignment'] ?? ($r['company_name'] ?? '')));
+                if (isMeaningfulAssignmentValue($rawComp)) {
+                    $compKey = normalizeCompanyCompareKey($rawComp);
+                    if ($compKey !== '' && isset($monitorsByKey[$compKey])) {
+                        $mId = (int) ($monitorsByKey[$compKey]['id'] ?? 0);
+                        $mUser = (string) ($monitorsByKey[$compKey]['username'] ?? '');
+                        $mName = (string) ($monitorsByKey[$compKey]['name'] ?? '');
+                    }
+                }
+            }
+        }
+
+        if ($mId > 0 && isset($monitorsById[$mId])) {
+            if ($mUser === '') $mUser = (string) $monitorsById[$mId]['username'];
+            if ($mName === '') $mName = (string) $monitorsById[$mId]['name'];
+        } elseif ($mUser !== '' && isset($monitorsByUsername[strtolower($mUser)])) {
+            $matchedMon = $monitorsByUsername[strtolower($mUser)];
+            if ($mId <= 0 && !empty($matchedMon['id'])) $mId = (int) $matchedMon['id'];
+            if ($mName === '') $mName = (string) $matchedMon['name'];
+        }
+
+        $r['monitor_id'] = $mId > 0 ? $mId : null;
+        $r['monitor_username'] = $mUser !== '' ? $mUser : null;
+        $r['monitor_name'] = $mName !== '' ? $mName : null;
+    }
+    unset($r);
+
+    return $rows;
+}
+
+/**
  * Build a strict SQL predicate scoping `student_profiles` rows to students actively
  * monitored by `$ctx` (never matching creator `teacher_id` or advisory `section`).
  */
-function buildStudentMonitorScopeSql(string $spAlias, array $ctx): array
+function buildStudentMonitorScopeSql(string $spAlias, array $ctx, ?PDO $pdo = null): array
 {
     $id = (int) ($ctx['id'] ?? 0);
     $uname = trim((string) ($ctx['username'] ?? ''));
     $fname = trim((string) ($ctx['fullName'] ?? ''));
     $companies = is_array($ctx['companies'] ?? null) ? $ctx['companies'] : [];
+    if ($pdo && !empty($ctx['companyKeys'])) {
+        $expanded = expandCompanyNamesByKeys($pdo, $ctx['companyKeys'], $companies);
+        if (!empty($expanded)) {
+            $companies = $expanded;
+        }
+    }
 
     $clauses = [];
     $params = [];
@@ -3121,6 +3341,7 @@ function buildStudentMonitorScopeSql(string $spAlias, array $ctx): array
         $clauses[] = "(
             ({$spAlias}.monitor_id IS NULL OR {$spAlias}.monitor_id = 0)
             AND TRIM(COALESCE({$spAlias}.monitor_username, '')) = ''
+            AND TRIM(COALESCE({$spAlias}.monitor_name, '')) = ''
             AND {$spAlias}.id IN (SELECT sa.student_id FROM student_assignments sa WHERE ({$saOr}) AND COALESCE(sa.status, 'assigned') != 'withdrawn')
         )";
     }
@@ -3130,6 +3351,7 @@ function buildStudentMonitorScopeSql(string $spAlias, array $ctx): array
         $clauses[] = "(
             ({$spAlias}.monitor_id IS NULL OR {$spAlias}.monitor_id = 0)
             AND TRIM(COALESCE({$spAlias}.monitor_username, '')) = ''
+            AND TRIM(COALESCE({$spAlias}.monitor_name, '')) = ''
             AND LOWER(TRIM(COALESCE({$spAlias}.company_assignment, ''))) IN ({$compPh})
         )";
         foreach ($companies as $c) {
@@ -3148,14 +3370,27 @@ function buildStudentMonitorScopeSql(string $spAlias, array $ctx): array
  * Exclude advisory students already assigned to a different monitoring teacher when an
  * adviser views Monitoring-scoped data.
  */
-function buildMonitoringTabAdviserFilterSql(string $spAlias, array $ctx): array
+function buildMonitoringTabAdviserFilterSql(string $spAlias, array $ctx, ?PDO $pdo = null): array
 {
     $id = (int) ($ctx['id'] ?? 0);
     $uname = trim((string) ($ctx['username'] ?? ''));
+    $fname = trim((string) ($ctx['fullName'] ?? ''));
+
+    $otherCompanySql = '';
+    $otherCompanyParams = [];
+    if ($pdo) {
+        $otherCompanies = findOtherMonitorsCompanyNames($pdo, $ctx);
+        if (!empty($otherCompanies)) {
+            $ph = implode(', ', array_fill(0, count($otherCompanies), '?'));
+            $otherCompanySql = " AND LOWER(TRIM(COALESCE({$spAlias}.company_assignment, ''))) NOT IN ({$ph})";
+            $otherCompanyParams = $otherCompanies;
+        }
+    }
+
     $selfChecks = [
-        "(({$spAlias}.monitor_id IS NULL OR {$spAlias}.monitor_id = 0) AND TRIM(COALESCE({$spAlias}.monitor_username, '')) = '' AND TRIM(COALESCE({$spAlias}.monitor_name, '')) = '')"
+        "(({$spAlias}.monitor_id IS NULL OR {$spAlias}.monitor_id = 0) AND TRIM(COALESCE({$spAlias}.monitor_username, '')) = '' AND TRIM(COALESCE({$spAlias}.monitor_name, '')) = ''{$otherCompanySql})"
     ];
-    $params = [];
+    $params = $otherCompanyParams;
     if ($id > 0) {
         $selfChecks[] = "{$spAlias}.monitor_id = ?";
         $params[] = $id;
@@ -3163,6 +3398,10 @@ function buildMonitoringTabAdviserFilterSql(string $spAlias, array $ctx): array
     if ($uname !== '') {
         $selfChecks[] = "LOWER(TRIM(COALESCE({$spAlias}.monitor_username, ''))) = LOWER(TRIM(?))";
         $params[] = $uname;
+    }
+    if ($fname !== '') {
+        $selfChecks[] = "(TRIM(COALESCE({$spAlias}.monitor_username, '')) = '' AND ({$spAlias}.monitor_id IS NULL OR {$spAlias}.monitor_id = 0) AND LOWER(TRIM(COALESCE({$spAlias}.monitor_name, ''))) = LOWER(TRIM(?)))";
+        $params[] = $fname;
     }
     return ['(' . implode(' OR ', $selfChecks) . ')', $params];
 }
