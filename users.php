@@ -1239,15 +1239,10 @@ try {
 
         $id = (int) $pdo->lastInsertId();
 
-        if (in_array($role, ['teacher', 'adviser']) && $sectionAssignment !== '') {
+        if (in_array($role, ['teacher', 'adviser']) && $sectionAssignment !== '' && $track !== '') {
             try {
-                if ($track !== '') {
-                    $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
-                        ->execute([$fullName, $track, $sectionAssignment]);
-                } else {
-                    $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
-                        ->execute([$fullName, $sectionAssignment]);
-                }
+                $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
+                    ->execute([$fullName, $track, $sectionAssignment]);
             } catch (Throwable $e) {}
         }
 
@@ -1909,15 +1904,10 @@ try {
             }
         }
 
-        if (in_array($role, ['teacher', 'adviser']) && $sectionAssignment !== '') {
+        if (in_array($role, ['teacher', 'adviser']) && $sectionAssignment !== '' && $track !== '') {
             try {
-                if ($track !== '') {
-                    $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
-                        ->execute([$fullName, $track, $sectionAssignment]);
-                } else {
-                    $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
-                        ->execute([$fullName, $sectionAssignment]);
-                }
+                $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
+                    ->execute([$fullName, $track, $sectionAssignment]);
             } catch (Throwable $e) {}
         }
 
