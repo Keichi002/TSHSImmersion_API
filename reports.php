@@ -63,9 +63,10 @@ try {
             $callerUser  = trim((string)($sessionUser['username'] ?? ''));
             $callerId    = (int)($sessionUser['id'] ?? 0);
             $adviserSection = trim((string)($sessionUser['section_assignment'] ?? ''));
+            $adviserTrack   = trim((string)($sessionUser['track'] ?? ''));
 
             $isTeacherScope = in_array($callerRole, ['teacher', 'adviser', 'monitor', 'coordinator', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor'], true);
-            if ($isTeacherScope && ($adviserSection === '' || $callerId <= 0) && ($callerId > 0 || $callerUser !== '')) {
+            if ($isTeacherScope && ($adviserSection === '' || $adviserTrack === '' || $callerId <= 0) && ($callerId > 0 || $callerUser !== '')) {
                 try {
                     $uClauses = [];
                     $uParams  = [];
@@ -77,11 +78,12 @@ try {
                         $uClauses[] = 'LOWER(TRIM(username)) = LOWER(TRIM(?))';
                         $uParams[]  = $callerUser;
                     }
-                    $uSecStmt = $pdo->prepare('SELECT id, section_assignment FROM users WHERE ' . implode(' OR ', $uClauses) . ' LIMIT 1');
+                    $uSecStmt = $pdo->prepare('SELECT id, section_assignment, track FROM users WHERE ' . implode(' OR ', $uClauses) . ' LIMIT 1');
                     $uSecStmt->execute($uParams);
                     if ($uSecRow = $uSecStmt->fetch(PDO::FETCH_ASSOC)) {
                         if ($callerId <= 0) $callerId = (int)$uSecRow['id'];
                         if ($adviserSection === '') $adviserSection = trim((string)($uSecRow['section_assignment'] ?? ''));
+                        if ($adviserTrack === '') $adviserTrack = trim((string)($uSecRow['track'] ?? ''));
                     }
                 } catch (Throwable $e) {}
             }
@@ -93,15 +95,18 @@ try {
             $teacherUser = trim($_GET['teacher_username'] ?? ($_GET['teacher'] ?? ''));
             $companyName = trim($_GET['company'] ?? ($_GET['company_name'] ?? ''));
 
-            $applyTeacherScope = static function (string &$q, array &$params, string $spAlias = 'sp') use ($isTeacherScope, $callerUser, $callerId, $adviserSection): void {
+            $applyTeacherScope = static function (string &$q, array &$params, string $spAlias = 'sp') use ($isTeacherScope, $callerUser, $callerId, $adviserSection, $adviserTrack): void {
                 if (!$isTeacherScope || $callerUser === '') return;
                 if ($adviserSection !== '') {
-                    $q .= " AND ({$spAlias}.teacher_username = ? OR {$spAlias}.monitor_username = ? OR (? > 0 AND {$spAlias}.teacher_id = ?) OR LOWER(TRIM({$spAlias}.section)) = LOWER(TRIM(?)))";
+                    $q .= " AND ({$spAlias}.teacher_username = ? OR {$spAlias}.monitor_username = ? OR (? > 0 AND {$spAlias}.teacher_id = ?) OR (LOWER(TRIM({$spAlias}.section)) = LOWER(TRIM(?)) AND (? = '' OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM({$spAlias}.strand), ''), TRIM({$spAlias}.track), '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')) OR LOWER(REPLACE(TRIM(COALESCE({$spAlias}.track, '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')))))";
                     $params[] = $callerUser;
                     $params[] = $callerUser;
                     $params[] = $callerId;
                     $params[] = $callerId;
                     $params[] = $adviserSection;
+                    $params[] = $adviserTrack;
+                    $params[] = $adviserTrack;
+                    $params[] = $adviserTrack;
                 } else {
                     $q .= " AND ({$spAlias}.teacher_username = ? OR {$spAlias}.monitor_username = ? OR (? > 0 AND {$spAlias}.teacher_id = ?))";
                     $params[] = $callerUser;
@@ -225,9 +230,17 @@ try {
                                SUM(CASE WHEN d.status IN (\'Present\',\'present\') THEN 1 ELSE 0 END) AS total_present,
                                SUM(CASE WHEN d.status IN (\'Late\',\'late\') THEN 1 ELSE 0 END) AS total_late,
                                SUM(CASE WHEN d.status IN (\'Absent\',\'absent\') THEN 1 ELSE 0 END) AS total_absent,
+                               ROUND(COALESCE(SUM(CASE WHEN LOWER(COALESCE(d.status, \'\')) != \'absent\' THEN d.hours_rendered ELSE 0 END), 0), 2) AS total_hours_rendered,
+                               ROUND(COALESCE(SUM(CASE WHEN LOWER(COALESCE(d.status, \'\')) != \'absent\' THEN d.hours_rendered ELSE 0 END), 0) / GREATEST(1, COUNT(DISTINCT sp.id)), 2) AS avg_hours_rendered,
                                AVG(fg.final_grade) AS avg_final_grade
                         FROM student_profiles sp
-                        LEFT JOIN dtr_records d ON d.username = (SELECT u2.username FROM users u2 WHERE u2.id = sp.user_id LIMIT 1)
+                        LEFT JOIN users u2 ON u2.id = sp.user_id
+                        LEFT JOIN dtr_records d ON (
+                            (d.student_id IS NOT NULL AND d.student_id > 0 AND (d.student_id = sp.id OR d.student_id = sp.user_id))
+                            OR (u2.username IS NOT NULL AND u2.username != \'\' AND LOWER(TRIM(d.username)) = LOWER(TRIM(u2.username)))
+                            OR (sp.email IS NOT NULL AND sp.email != \'\' AND LOWER(TRIM(d.username)) = LOWER(TRIM(sp.email)))
+                            OR (sp.full_name IS NOT NULL AND sp.full_name != \'\' AND LOWER(TRIM(d.student_name)) = LOWER(TRIM(sp.full_name)))
+                        )
                         LEFT JOIN final_grades fg ON fg.student_id = sp.id AND fg.school_year = sp.school_year
                         WHERE sp.status = \'active\'
                     ';
@@ -271,8 +284,8 @@ try {
                     if ($companyName){ $q .= ' AND d.company_name LIKE ?'; $params[] = "%{$companyName}%"; }
                     if ($isTeacherScope && ($callerUser !== '' || $callerId > 0)) {
                         if ($adviserSection !== '') {
-                            $q .= ' AND (LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND sp.teacher_id = ?) OR LOWER(TRIM(COALESCE(NULLIF(d.section, ""), sp.section))) = LOWER(TRIM(?)))';
-                            $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $adviserSection;
+                            $q .= ' AND (LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND sp.teacher_id = ?) OR (LOWER(TRIM(COALESCE(NULLIF(d.section, ""), sp.section))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))))';
+                            $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $adviserSection; $params[] = $adviserTrack; $params[] = $adviserTrack; $params[] = $adviserTrack;
                         } else {
                             $q .= ' AND (LOWER(TRIM(COALESCE(d.teacher_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND d.teacher_id = ?) OR LOWER(TRIM(COALESCE(sp.teacher_username, ""))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.monitor_username, ""))) = LOWER(TRIM(?)) OR (? > 0 AND sp.teacher_id = ?))';
                             $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId; $params[] = $callerUser; $params[] = $callerUser; $params[] = $callerId; $params[] = $callerId;
@@ -301,27 +314,7 @@ try {
                             if ($dow >= 6) continue;
                         }
 
-                        $hrs = (float)($r['hours_rendered'] ?? 0);
-                        if ($hrs <= 0 && !empty($r['total_duration'])) {
-                            if (preg_match('/(\d+)\s*h(?:\s*(\d+)\s*m)?/i', (string)$r['total_duration'], $m)) {
-                                $hPart = (int)$m[1];
-                                $mPart = isset($m[2]) ? (int)$m[2] : 0;
-                                $hrs = round($hPart + ($mPart / 60), 2);
-                            }
-                        }
-                        if ($hrs <= 0 && !empty($r['time_in']) && !empty($r['time_out']) && !empty($r['shift_date'])) {
-                            $stTs = strtotime("{$r['shift_date']} {$r['time_in']}");
-                            $etTs = strtotime("{$r['shift_date']} {$r['time_out']}");
-                            if ($stTs !== false && $etTs !== false && $etTs > $stTs) {
-                                $sec = $etTs - $stTs;
-                                $lStart = strtotime("{$r['shift_date']} 12:00:00");
-                                $lEnd = strtotime("{$r['shift_date']} 13:00:00");
-                                if ($stTs < $lStart && $etTs >= $lEnd) {
-                                    $sec = max(0, $sec - 3600);
-                                }
-                                $hrs = min(8.0, round($sec / 3600, 2));
-                            }
-                        }
+                        $hrs = computeEffectiveDtrHours($r);
                         $r['hours_rendered'] = number_format($hrs, 2, '.', '');
                         $r['hoursRendered'] = $hrs;
                         $totalHoursSum += $hrs;

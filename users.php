@@ -695,10 +695,12 @@ try {
                             $pdo->prepare('UPDATE dtr_records SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')->execute([$uId]);
                             $pdo->prepare('UPDATE files SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')->execute([$uId]);
 
-                            // Clear teacher assignment from academic records
+                            // Clear teacher assignment from academic records (scoped to this teacher / track+section)
+                            $uTrack = trim((string)($row['track'] ?? ''));
                             $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(teacher_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?))')->execute([$uFullName, $uUsername]);
                             if (!empty($row['section_assignment'])) {
-                                $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))')->execute([$row['section_assignment']]);
+                                $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))')
+                                    ->execute([$row['section_assignment'], $uTrack, $uTrack]);
                             }
                         }
                         if ($uUsername !== '') {
@@ -1197,17 +1199,22 @@ try {
         }
 
         $sectionAssignment = formatFormalTitleCase($input['sectionAssignment'] ?? ($input['section_assignment'] ?? ($input['advisorySection'] ?? ($input['section'] ?? ''))));
+        $track = trim($input['track'] ?? ($input['strand'] ?? ''));
         if (in_array($role, ['teacher', 'adviser']) && $sectionAssignment !== '') {
-            $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND section_assignment = ? AND status = "active"');
-            $secCheck->execute([$sectionAssignment]);
+            if ($track !== '') {
+                $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND status = "active"');
+                $secCheck->execute([$sectionAssignment, $track]);
+            } else {
+                $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND TRIM(COALESCE(track, "")) = "" AND status = "active"');
+                $secCheck->execute([$sectionAssignment]);
+            }
             $existingTeacher = $secCheck->fetch();
             if ($existingTeacher) {
-                jsonError("Section '{$sectionAssignment}' is already occupied by teacher {$existingTeacher['full_name']} (@{$existingTeacher['username']}). Only one teacher is allowed per section.");
+                $trackLabel = $track !== '' ? " under '{$track}'" : '';
+                jsonError("Section '{$sectionAssignment}'{$trackLabel} is already occupied by teacher {$existingTeacher['full_name']} (@{$existingTeacher['username']}). Only one teacher is allowed per strand section.");
             }
         }
         $subRole = ($role === 'monitor' || !empty($input['subRole']) || !empty($input['sub_role'])) ? 'monitor' : null;
-
-        $track = trim($input['track'] ?? ($input['strand'] ?? ''));
         $stmt = $pdo->prepare(
             "INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, sub_role, company_assignment, section_assignment, track, {$pwCol}, status)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -1234,7 +1241,13 @@ try {
 
         if (in_array($role, ['teacher', 'adviser']) && $sectionAssignment !== '') {
             try {
-                $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))')->execute([$fullName, $sectionAssignment]);
+                if ($track !== '') {
+                    $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
+                        ->execute([$fullName, $track, $sectionAssignment]);
+                } else {
+                    $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
+                        ->execute([$fullName, $sectionAssignment]);
+                }
             } catch (Throwable $e) {}
         }
 
@@ -1280,15 +1293,16 @@ try {
                 }
             }
             if ($teacherId <= 0 && $section !== '') {
-                // Match active teacher assigned to the same section across any strand
+                // Match active teacher assigned to this student's track + section (never across another strand)
                 $tCheckSec = $pdo->prepare(
                     "SELECT id, full_name, username FROM users
                      WHERE role IN ('teacher', 'adviser')
                        AND LOWER(TRIM(COALESCE(section_assignment, ''))) = LOWER(TRIM(?))
+                       AND (? = '' OR LOWER(REPLACE(TRIM(COALESCE(track, '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')))
                        AND status = 'active'
                      LIMIT 1"
                 );
-                $tCheckSec->execute([$section]);
+                $tCheckSec->execute([$section, $track, $track]);
                 $tRowSec = $tCheckSec->fetch();
                 if ($tRowSec) {
                     $teacherId       = (int)$tRowSec['id'];
@@ -1306,11 +1320,12 @@ try {
                               OR LOWER(TRIM(u.username)) = LOWER(TRIM(ar.teacher_name))
                           )
                          WHERE LOWER(TRIM(ar.section_name)) = LOWER(TRIM(?))
+                           AND (? = '' OR LOWER(REPLACE(TRIM(ar.strand_code), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')))
                            AND TRIM(COALESCE(ar.teacher_name, '')) != ''
                          ORDER BY ar.id ASC
                          LIMIT 1"
                     );
-                    $tCheckAr->execute([$section]);
+                    $tCheckAr->execute([$section, $track, $track]);
                     $tRowAr = $tCheckAr->fetch();
                     if ($tRowAr) {
                         $teacherId       = (int)$tRowAr['id'];
@@ -1608,11 +1623,18 @@ try {
                     }
                 }
                 if (in_array($existingRoleLower, ['teacher', 'adviser'], true) && $existingSection !== '') {
-                    $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND status = "active" AND id != ?');
-                    $secCheck->execute([$existingSection, $id]);
+                    $existingTrack = trim((string)($existing['track'] ?? ''));
+                    if ($existingTrack !== '') {
+                        $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND status = "active" AND id != ?');
+                        $secCheck->execute([$existingSection, $existingTrack, $id]);
+                    } else {
+                        $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND TRIM(COALESCE(track, "")) = "" AND status = "active" AND id != ?');
+                        $secCheck->execute([$existingSection, $id]);
+                    }
                     $existingTeacher = $secCheck->fetch();
                     if ($existingTeacher) {
-                        jsonError("Section '{$existingSection}' is already occupied by teacher {$existingTeacher['full_name']} (@{$existingTeacher['username']}). Only one teacher is allowed per section.", 409);
+                        $trackLabel = $existingTrack !== '' ? " under '{$existingTrack}'" : '';
+                        jsonError("Section '{$existingSection}'{$trackLabel} is already occupied by teacher {$existingTeacher['full_name']} (@{$existingTeacher['username']}). Only one teacher is allowed per strand section.", 409);
                     }
                 }
             }
@@ -1797,20 +1819,26 @@ try {
                     ? formatFormalTitleCase((string) $input['advisorySection']) 
                     : (array_key_exists('section', $input) ? formatFormalTitleCase((string) $input['section']) : ($existing['section_assignment'] ?? null))));
 
+        $track = trim($input['track'] ?? ($input['strand'] ?? ($existing['track'] ?? '')));
+
         if (!$isDeactivating && in_array($role, ['teacher', 'adviser']) && !empty($sectionAssignment)) {
-            $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND section_assignment = ? AND id != ? AND status = "active"');
-            $secCheck->execute([$sectionAssignment, $id]);
+            if ($track !== '') {
+                $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND id != ? AND status = "active"');
+                $secCheck->execute([$sectionAssignment, $track, $id]);
+            } else {
+                $secCheck = $pdo->prepare('SELECT id, full_name, username FROM users WHERE role IN ("teacher", "adviser") AND LOWER(TRIM(section_assignment)) = LOWER(TRIM(?)) AND TRIM(COALESCE(track, "")) = "" AND id != ? AND status = "active"');
+                $secCheck->execute([$sectionAssignment, $id]);
+            }
             $existingTeacher = $secCheck->fetch();
             if ($existingTeacher) {
-                jsonError("Section '{$sectionAssignment}' is already occupied by teacher {$existingTeacher['full_name']} (@{$existingTeacher['username']}). Only one teacher is allowed per section.");
+                $trackLabel = $track !== '' ? " under '{$track}'" : '';
+                jsonError("Section '{$sectionAssignment}'{$trackLabel} is already occupied by teacher {$existingTeacher['full_name']} (@{$existingTeacher['username']}). Only one teacher is allowed per strand section.");
             }
         }
 
         $subRole = ($role === 'monitor' || !empty($input['subRole']) || !empty($input['sub_role'])) 
             ? 'monitor' 
             : ($role === 'teacher' ? ($existing['sub_role'] ?? null) : null);
-
-        $track = trim($input['track'] ?? ($input['strand'] ?? ($existing['track'] ?? '')));
 
         if ($password !== '') {
             $newHash = password_hash($password, PASSWORD_DEFAULT);
@@ -1869,17 +1897,27 @@ try {
         }
 
         if (in_array($existing['role'] ?? '', ['teacher', 'adviser'])) {
-            $oldSec = trim($existing['section_assignment'] ?? '');
-            if ($oldSec !== '' && strtolower($oldSec) !== strtolower($sectionAssignment)) {
+            $oldSec = trim((string)($existing['section_assignment'] ?? ''));
+            $oldTrack = trim((string)($existing['track'] ?? ''));
+            $secChanged = ($oldSec !== '' && strtolower($oldSec) !== strtolower((string)$sectionAssignment));
+            $trackChanged = ($oldTrack !== '' && strcasecmp($oldTrack, $track) !== 0);
+            if ($secChanged || $trackChanged) {
                 try {
-                    $pdo->prepare("UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND teacher_name = ?")->execute([$oldSec, $existing['full_name']]);
+                    $pdo->prepare("UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND (? = '' OR LOWER(REPLACE(TRIM(strand_code), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', ''))) AND LOWER(TRIM(COALESCE(teacher_name, ''))) = LOWER(TRIM(?))")
+                        ->execute([$oldSec, $oldTrack, $oldTrack, (string)($existing['full_name'] ?? '')]);
                 } catch (Throwable $e) {}
             }
         }
 
         if (in_array($role, ['teacher', 'adviser']) && $sectionAssignment !== '') {
             try {
-                $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))')->execute([$fullName, $sectionAssignment]);
+                if ($track !== '') {
+                    $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) AND LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
+                        ->execute([$fullName, $track, $sectionAssignment]);
+                } else {
+                    $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
+                        ->execute([$fullName, $sectionAssignment]);
+                }
             } catch (Throwable $e) {}
         }
 
@@ -2074,12 +2112,13 @@ try {
             $pdo->prepare('UPDATE files SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')
                 ->execute([$userId]);
 
-            // Clear teacher assignment from academic records
+            // Clear teacher assignment from academic records (scoped to this teacher / track+section)
+            $exTrack = trim((string)($existing['track'] ?? ''));
             $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(teacher_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?))')
                 ->execute([$existing['full_name'] ?? '', $existing['username'] ?? '']);
             if (!empty($existing['section_assignment'])) {
-                $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))')
-                    ->execute([$existing['section_assignment']]);
+                $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))')
+                    ->execute([$existing['section_assignment'], $exTrack, $exTrack]);
             }
         }
 

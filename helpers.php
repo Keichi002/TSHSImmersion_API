@@ -2355,6 +2355,7 @@ function attachEvaluationEligibilityToStudentRows(PDO $pdo, array $rows): array
         $userId = (int)($row['user_id'] ?? 0);
         $portalUser = strtolower(trim((string)($row['portal_username'] ?? ($row['username'] ?? ''))));
         $email = strtolower(trim((string)($row['email'] ?? '')));
+        $lrn = strtolower(trim((string)($row['lrn'] ?? '')));
         $fullName = strtolower(trim((string)($row['full_name'] ?? ($row['student_name'] ?? ''))));
 
         if ($spId > 0) $spIds[$spId] = $spId;
@@ -2364,6 +2365,7 @@ function attachEvaluationEligibilityToStudentRows(PDO $pdo, array $rows): array
         if ($spId > 0) $keys[(string)$spId] = true;
         if ($userId > 0) $keys[(string)$userId] = true;
         if ($portalUser !== '') $keys[$portalUser] = true;
+        if ($lrn !== '') $keys[$lrn] = true;
         if ($email !== '') {
             $keys[$email] = true;
             $atPos = strpos($email, '@');
@@ -2417,12 +2419,14 @@ function attachEvaluationEligibilityToStudentRows(PDO $pdo, array $rows): array
                 $phStr = implode(',', array_fill(0, count($allStrings), '?'));
                 $conds[] = "LOWER(TRIM(COALESCE(username, ''))) IN ({$phStr})";
                 $conds[] = "LOWER(TRIM(COALESCE(student_name, ''))) IN ({$phStr})";
-                $params = array_merge($params, $allStrings, $allStrings);
+                $conds[] = "LOWER(TRIM(COALESCE(lrn, ''))) IN ({$phStr})";
+                $params = array_merge($params, $allStrings, $allStrings, $allStrings);
             }
             $stmt = $pdo->prepare("
-                SELECT id, student_id,
+                SELECT id, student_id, status, shift_date, time_in, time_out, total_duration,
                        LOWER(TRIM(COALESCE(username, ''))) AS u_key,
                        LOWER(TRIM(COALESCE(student_name, ''))) AS sn_key,
+                       LOWER(TRIM(COALESCE(lrn, ''))) AS lrn_key,
                        COALESCE(hours_rendered, 0) AS hours_rendered
                 FROM dtr_records
                 WHERE LOWER(TRIM(COALESCE(status, ''))) != 'absent'
@@ -2545,22 +2549,29 @@ function attachEvaluationEligibilityToStudentRows(PDO $pdo, array $rows): array
             if ($did > 0 && isset($seenDtrIds[$did])) {
                 continue;
             }
+            if (isWeekendAutoAbsentDtrRow($dtr)) {
+                continue;
+            }
             $dStId = (int)($dtr['student_id'] ?? 0);
             $dUser = $dtr['u_key'] ?? '';
             $dName = $dtr['sn_key'] ?? '';
+            $dLrn = $dtr['lrn_key'] ?? '';
             $matches = (($spId > 0 && $dStId === $spId)
                 || ($userId > 0 && $dStId === $userId)
                 || ($dUser !== '' && isset($keysLookup[$dUser]))
-                || ($dName !== '' && isset($keysLookup[$dName])));
+                || ($dName !== '' && isset($keysLookup[$dName]))
+                || ($dLrn !== '' && isset($keysLookup[$dLrn])));
             if ($matches) {
                 if ($did > 0) $seenDtrIds[$did] = true;
-                $dtrHoursSum += (float)($dtr['hours_rendered'] ?? 0);
+                $dtrHoursSum += computeEffectiveDtrHours($dtr);
             }
         }
         if ($dtrHoursSum <= 0 && !empty($row['hours_rendered'])) {
             $dtrHoursSum = (float)$row['hours_rendered'];
         }
         $dtrHoursSum = round($dtrHoursSum, 2);
+        $row['hours_rendered'] = $dtrHoursSum;
+        $row['hoursRendered'] = $dtrHoursSum;
 
         // Daily journals check
         $seenJournalIds = [];
@@ -2691,6 +2702,226 @@ function attachEvaluationEligibilityToStudentRows(PDO $pdo, array $rows): array
     unset($row);
 
     return $rows;
+}
+
+/**
+ * Detect ghost weekend auto-absent DTR rows created without any clock-in.
+ */
+function isWeekendAutoAbsentDtrRow(array $row): bool
+{
+    $st = strtolower(trim((string)($row['status'] ?? '')));
+    if ($st === 'absent' && empty($row['time_in']) && !empty($row['shift_date'])) {
+        $ts = strtotime((string)$row['shift_date']);
+        if ($ts !== false && (int)date('N', $ts) >= 6) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Compute effective rendered hours for a single DTR record using stored hours_rendered,
+ * total_duration text, or time_in / time_out (deducting 1h lunch across 12:00-13:00, capped at 8h).
+ */
+function computeEffectiveDtrHours(array $row): float
+{
+    $statusLower = strtolower(trim((string)($row['status'] ?? '')));
+    if ($statusLower === 'absent') {
+        return 0.0;
+    }
+
+    $hrs = (float)($row['hours_rendered'] ?? 0);
+    if ($hrs > 0) {
+        return round($hrs, 2);
+    }
+
+    $durationText = trim((string)($row['total_duration'] ?? ''));
+    if ($durationText !== '' && preg_match('/(\d+)\s*h(?:\s*(\d+)\s*m)?/i', $durationText, $m)) {
+        $hPart = (int)$m[1];
+        $mPart = isset($m[2]) ? (int)$m[2] : 0;
+        $parsed = round($hPart + ($mPart / 60), 2);
+        if ($parsed > 0) {
+            return min(8.0, $parsed);
+        }
+    }
+
+    $timeIn = trim((string)($row['time_in'] ?? ''));
+    $timeOut = trim((string)($row['time_out'] ?? ''));
+    $shiftDate = trim((string)($row['shift_date'] ?? '1970-01-01'));
+    if ($shiftDate === '') {
+        $shiftDate = '1970-01-01';
+    }
+    if ($timeIn !== '' && $timeOut !== '') {
+        $stTs = strtotime("{$shiftDate} {$timeIn}");
+        $etTs = strtotime("{$shiftDate} {$timeOut}");
+        if ($stTs !== false && $etTs !== false && $etTs > $stTs) {
+            $sec = $etTs - $stTs;
+            $lStart = strtotime("{$shiftDate} 12:00:00");
+            $lEnd = strtotime("{$shiftDate} 13:00:00");
+            if ($lStart !== false && $lEnd !== false && $stTs < $lStart && $etTs >= $lEnd) {
+                $sec = max(0, $sec - 3600);
+            }
+            return min(8.0, round($sec / 3600, 2));
+        }
+    }
+
+    return 0.0;
+}
+
+/**
+ * Batch-resolve real total DTR hours rendered for an array of student rows.
+ * Returns a map of input array index => rounded float hours.
+ */
+function getStudentRenderedHoursMap(PDO $pdo, array $studentRefs): array
+{
+    if (empty($studentRefs)) {
+        return [];
+    }
+
+    $ids = [];
+    $strings = [];
+    $rowKeys = [];
+
+    foreach ($studentRefs as $idx => $row) {
+        $spId = (int)($row['student_id'] ?? ($row['id'] ?? 0));
+        $userId = (int)($row['user_id'] ?? 0);
+        $portalUser = strtolower(trim((string)($row['portal_username'] ?? ($row['username'] ?? ''))));
+        $email = strtolower(trim((string)($row['email'] ?? ($row['profileEmail'] ?? ''))));
+        $lrn = strtolower(trim((string)($row['lrn'] ?? '')));
+        $fullName = strtolower(trim((string)($row['full_name'] ?? ($row['student_name'] ?? ($row['name'] ?? '')))));
+
+        if ($spId > 0) $ids[$spId] = $spId;
+        if ($userId > 0) $ids[$userId] = $userId;
+
+        $keys = [];
+        if ($spId > 0) $keys[(string)$spId] = true;
+        if ($userId > 0) $keys[(string)$userId] = true;
+        if ($portalUser !== '') $keys[$portalUser] = true;
+        if ($lrn !== '') $keys[$lrn] = true;
+        if ($email !== '') {
+            $keys[$email] = true;
+            $atPos = strpos($email, '@');
+            if ($atPos !== false && $atPos > 0) {
+                $keys[substr($email, 0, $atPos)] = true;
+            }
+        }
+        if ($fullName !== '') $keys[$fullName] = true;
+
+        foreach (array_keys($keys) as $k) {
+            $strings[$k] = $k;
+        }
+        $rowKeys[$idx] = [
+            'spId'   => $spId,
+            'userId' => $userId,
+            'lookup' => $keys,
+        ];
+    }
+
+    $allIds = array_values($ids);
+    $allStrings = array_values($strings);
+    $dtrRows = [];
+
+    if (!empty($allIds) || !empty($allStrings)) {
+        try {
+            $conds = [];
+            $params = [];
+            if (!empty($allIds)) {
+                $phId = implode(',', array_fill(0, count($allIds), '?'));
+                $conds[] = "student_id IN ({$phId})";
+                $params = array_merge($params, $allIds);
+            }
+            if (!empty($allStrings)) {
+                $phStr = implode(',', array_fill(0, count($allStrings), '?'));
+                $conds[] = "LOWER(TRIM(COALESCE(username, ''))) IN ({$phStr})";
+                $conds[] = "LOWER(TRIM(COALESCE(student_name, ''))) IN ({$phStr})";
+                $conds[] = "LOWER(TRIM(COALESCE(lrn, ''))) IN ({$phStr})";
+                $params = array_merge($params, $allStrings, $allStrings, $allStrings);
+            }
+            $stmt = $pdo->prepare("
+                SELECT id, student_id, status, shift_date, time_in, time_out, total_duration, hours_rendered,
+                       LOWER(TRIM(COALESCE(username, ''))) AS u_key,
+                       LOWER(TRIM(COALESCE(student_name, ''))) AS sn_key,
+                       LOWER(TRIM(COALESCE(lrn, ''))) AS lrn_key
+                FROM dtr_records
+                WHERE LOWER(TRIM(COALESCE(status, ''))) != 'absent'
+                  AND (" . implode(' OR ', $conds) . ")
+            ");
+            $stmt->execute($params);
+            $dtrRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {
+            $dtrRows = [];
+        }
+    }
+
+    $result = [];
+    foreach ($studentRefs as $idx => $row) {
+        $rk = $rowKeys[$idx];
+        $spId = $rk['spId'];
+        $userId = $rk['userId'];
+        $lookup = $rk['lookup'];
+        $seenDtrIds = [];
+        $sum = 0.0;
+
+        foreach ($dtrRows as $dtr) {
+            $did = (int)($dtr['id'] ?? 0);
+            if ($did > 0 && isset($seenDtrIds[$did])) continue;
+            if (isWeekendAutoAbsentDtrRow($dtr)) continue;
+            $dStId = (int)($dtr['student_id'] ?? 0);
+            $dUser = $dtr['u_key'] ?? '';
+            $dName = $dtr['sn_key'] ?? '';
+            $dLrn = $dtr['lrn_key'] ?? '';
+            $matched = (($spId > 0 && $dStId === $spId)
+                || ($userId > 0 && $dStId === $userId)
+                || ($dUser !== '' && isset($lookup[$dUser]))
+                || ($dName !== '' && isset($lookup[$dName]))
+                || ($dLrn !== '' && isset($lookup[$dLrn])));
+            if ($matched) {
+                if ($did > 0) $seenDtrIds[$did] = true;
+                $sum += computeEffectiveDtrHours($dtr);
+            }
+        }
+
+        if ($sum <= 0 && !empty($row['hours_rendered'])) {
+            $sum = (float)$row['hours_rendered'];
+        }
+        $result[$idx] = round($sum, 2);
+    }
+
+    return $result;
+}
+
+/**
+ * Resolve total rendered hours for a single student reference.
+ */
+function getSingleStudentRenderedHours(PDO $pdo, array $studentRef): float
+{
+    $map = getStudentRenderedHoursMap($pdo, [$studentRef]);
+    return (float)($map[0] ?? 0.0);
+}
+
+/**
+ * Sync student_profiles.hours_rendered column if available.
+ */
+function syncStudentProfileHoursRendered(PDO $pdo, int $studentId, string $username = '', string $studentName = '', string $lrn = ''): void
+{
+    try {
+        $stmt = $pdo->prepare("
+            SELECT sp.id, sp.user_id, sp.full_name, sp.lrn, sp.email, u.username AS portal_username, sp.hours_rendered
+            FROM student_profiles sp
+            LEFT JOIN users u ON u.id = sp.user_id
+            WHERE (? > 0 AND (sp.id = ? OR sp.user_id = ?))
+               OR (? != '' AND (LOWER(TRIM(COALESCE(u.username, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(sp.email, ''))) = LOWER(TRIM(?))))
+               OR (? != '' AND LOWER(TRIM(COALESCE(sp.full_name, ''))) = LOWER(TRIM(?)))
+               OR (? != '' AND sp.lrn = ?)
+            LIMIT 1
+        ");
+        $stmt->execute([$studentId, $studentId, $studentId, $username, $username, $username, $studentName, $studentName, $lrn, $lrn]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row) {
+            $total = getSingleStudentRenderedHours($pdo, $row);
+            $pdo->prepare('UPDATE student_profiles SET hours_rendered = ? WHERE id = ?')->execute([$total, (int)$row['id']]);
+        }
+    } catch (Throwable $e) {}
 }
 
 /**

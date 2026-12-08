@@ -27,22 +27,21 @@ try {
         if ($lrnExact !== '') {
             $stmt = $pdo->prepare("
                 SELECT 
-                    sp.id, 
-                    sp.full_name, 
-                    sp.lrn, 
-                    sp.email, 
-                    COALESCE(sp.teacher_name, u.full_name, 'Teacher Coordinator') AS teacher_name,
-                    COALESCE(sp.teacher_username, u.username, 'teacher') AS teacher_username,
+                    sp.*, 
+                    u.username AS portal_username,
+                    COALESCE(sp.teacher_name, tu.full_name, 'Teacher Coordinator') AS teacher_name,
+                    COALESCE(sp.teacher_username, tu.username, 'teacher') AS teacher_username,
                     COALESCE(sp.track, 'TVL-ICT') AS track,
-                    COALESCE(sp.company_assignment, 'Unassigned') AS company_assignment,
-                    (SELECT COALESCE(SUM(d.hours_rendered), 80) FROM dtr_records d WHERE LOWER(d.student_name) = LOWER(sp.full_name)) AS hours_rendered
+                    COALESCE(sp.company_assignment, 'Unassigned') AS company_assignment
                 FROM student_profiles sp
-                LEFT JOIN users u ON u.id = sp.teacher_id
+                LEFT JOIN users u ON u.id = sp.user_id
+                LEFT JOIN users tu ON tu.id = sp.teacher_id
                 WHERE sp.lrn = ? LIMIT 1
             ");
             $stmt->execute([$lrnExact]);
             $found = $stmt->fetch(PDO::FETCH_ASSOC);
             if ($found) {
+                $hours = getSingleStudentRenderedHours($pdo, $found);
                 jsonSuccess([
                     'id' => (int)$found['id'],
                     'fullName' => $found['full_name'],
@@ -52,61 +51,77 @@ try {
                     'teacherUsername' => $found['teacher_username'] ?? '',
                     'strand' => $found['track'] ?: '',
                     'hostCompany' => $found['company_assignment'] ?: '',
-                    'hoursRendered' => (int)$found['hours_rendered']
+                    'hoursRendered' => $hours
                 ]);
             }
         }
 
         $sql = "
-            SELECT 
-                sp.id, 
-                sp.full_name, 
-                sp.lrn, 
-                sp.email, 
-                COALESCE(sp.teacher_name, u.full_name, '') AS teacher_name,
-                COALESCE(sp.teacher_username, u.username, '') AS teacher_username,
-                COALESCE(sp.track, '') AS track,
-                COALESCE(sp.company_assignment, '') AS company_assignment,
-                (SELECT COALESCE(SUM(d.hours_rendered), 0) FROM dtr_records d WHERE LOWER(d.student_name) = LOWER(sp.full_name) OR d.username = sp.email OR d.student_id = sp.id) AS hours_rendered
+            SELECT sp.*, u.username AS portal_username,
+                   COALESCE(sp.teacher_name, tu.full_name, '') AS resolved_teacher_name,
+                   COALESCE(sp.teacher_username, tu.username, '') AS resolved_teacher_username
             FROM student_profiles sp
-            LEFT JOIN users u ON u.id = sp.teacher_id
+            LEFT JOIN users u ON u.id = sp.user_id
+            LEFT JOIN users tu ON tu.id = sp.teacher_id
             WHERE sp.full_name LIKE ? OR sp.lrn LIKE ?
-            UNION
-            SELECT 
-                sri.id,
-                sri.full_name,
-                sri.lrn,
-                sri.email,
-                COALESCE(u2.full_name, '') AS teacher_name,
-                COALESCE(u2.username, '') AS teacher_username,
-                '' AS track,
-                '' AS company_assignment,
-                0 AS hours_rendered
-            FROM student_roster_imports sri
-            LEFT JOIN users u2 ON u2.id = sri.teacher_id
-            WHERE sri.full_name LIKE ? OR sri.lrn LIKE ?
-            ORDER BY full_name ASC
+            ORDER BY sp.full_name ASC
             LIMIT 25
         ";
 
         $searchPattern = '%' . $query . '%';
         $stmt = $pdo->prepare($sql);
-        $stmt->execute([$searchPattern, $searchPattern, $searchPattern, $searchPattern]);
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $stmt->execute([$searchPattern, $searchPattern]);
+        $spRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $hoursMap = getStudentRenderedHoursMap($pdo, $spRows);
 
-        $data = array_map(function ($r) {
-            return [
+        $seenLrn = [];
+        $data = [];
+        foreach ($spRows as $idx => $r) {
+            if (!empty($r['lrn'])) {
+                $seenLrn[trim((string)$r['lrn'])] = true;
+            }
+            $data[] = [
                 'id' => (int)$r['id'],
                 'fullName' => $r['full_name'],
                 'lrn' => $r['lrn'],
                 'email' => $r['email'] ?? '',
-                'teacherName' => $r['teacher_name'] ?? '',
-                'teacherUsername' => $r['teacher_username'] ?? '',
+                'teacherName' => $r['resolved_teacher_name'] ?? '',
+                'teacherUsername' => $r['resolved_teacher_username'] ?? '',
                 'strand' => $r['track'] ?? '',
                 'hostCompany' => $r['company_assignment'] ?? '',
-                'hoursRendered' => (int)($r['hours_rendered'] ?? 0)
+                'hoursRendered' => round((float)($hoursMap[$idx] ?? 0), 2)
             ];
-        }, $rows);
+        }
+
+        if (count($data) < 25) {
+            $remLimit = 25 - count($data);
+            $sriStmt = $pdo->prepare("
+                SELECT sri.id, sri.full_name, sri.lrn, sri.email,
+                       COALESCE(u2.full_name, '') AS teacher_name,
+                       COALESCE(u2.username, '') AS teacher_username
+                FROM student_roster_imports sri
+                LEFT JOIN users u2 ON u2.id = sri.teacher_id
+                WHERE sri.full_name LIKE ? OR sri.lrn LIKE ?
+                ORDER BY sri.full_name ASC
+                LIMIT {$remLimit}
+            ");
+            $sriStmt->execute([$searchPattern, $searchPattern]);
+            foreach ($sriStmt->fetchAll(PDO::FETCH_ASSOC) as $sri) {
+                $sriLrn = trim((string)($sri['lrn'] ?? ''));
+                if ($sriLrn !== '' && isset($seenLrn[$sriLrn])) continue;
+                $data[] = [
+                    'id' => (int)$sri['id'],
+                    'fullName' => $sri['full_name'],
+                    'lrn' => $sri['lrn'],
+                    'email' => $sri['email'] ?? '',
+                    'teacherName' => $sri['teacher_name'] ?? '',
+                    'teacherUsername' => $sri['teacher_username'] ?? '',
+                    'strand' => '',
+                    'hostCompany' => '',
+                    'hoursRendered' => getSingleStudentRenderedHours($pdo, $sri)
+                ];
+            }
+        }
 
         jsonSuccess($data);
     }

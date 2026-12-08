@@ -345,33 +345,33 @@ try {
                     SELECT id FROM student_profiles
                     WHERE (teacher_id = ? AND ? > 0)
                        OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)))
+                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))
                 )
                 OR dtr_records.student_id IN (
                     SELECT user_id FROM student_profiles
                     WHERE user_id IS NOT NULL AND (
                         (teacher_id = ? AND ? > 0)
                         OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                        OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)))
+                        OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))
                     )
                 )
                 OR dtr_records.username IN (SELECT email FROM student_profiles WHERE (teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)))
-                OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?))))))
+                OR dtr_records.username IN (SELECT username FROM users WHERE id IN (SELECT user_id FROM student_profiles WHERE user_id IS NOT NULL AND ((teacher_id = ? AND ? > 0) OR LOWER(TRIM(COALESCE(teacher_username, ""))) = LOWER(TRIM(?)) OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))))))
                 OR LOWER(TRIM(COALESCE(dtr_records.student_name, ""))) IN (
                     SELECT LOWER(TRIM(COALESCE(full_name, ""))) FROM student_profiles
                     WHERE (teacher_id = ? AND ? > 0)
                        OR (teacher_username IS NOT NULL AND teacher_username != "" AND LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)))
-                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)))
+                       OR (? != "" AND LOWER(TRIM(COALESCE(section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(strand), ""), TRIM(track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))
                 )
             )';
             array_push(
                 $params,
                 $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack,
                 $teacherId, $teacherId, $teacherUser,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection,
-                $teacherId, $teacherId, $teacherUser, $tSection, $tSection
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack,
+                $teacherId, $teacherId, $teacherUser, $tSection, $tSection, $tTrack, $tTrack, $tTrack
             );
         }
 
@@ -487,7 +487,7 @@ try {
         $activeShifts = 0;
 
         $data = array_map(function($r) use (&$totalHours, &$activeShifts) {
-            $hrs = (float)($r['hours_rendered'] ?? 0);
+            $hrs = computeEffectiveDtrHours($r);
             $totalHours += $hrs;
             $isActive = empty($r['time_out']);
             if ($isActive) $activeShifts++;
@@ -590,7 +590,7 @@ try {
                 }
             }
             if ($tRow) {
-                $hrs = (float)($tRow['hours_rendered'] ?? 0);
+                $hrs = computeEffectiveDtrHours($tRow);
                 $durationText = $tRow['total_duration'];
                 if (!$durationText && !empty($tRow['time_in']) && !empty($tRow['time_out'])) {
                     $st = strtotime("{$tRow['shift_date']} {$tRow['time_in']}");
@@ -793,6 +793,7 @@ try {
                     WHERE id = ?
                 ');
                 $stmt->execute([$amIn, $amOut, $pmIn, $pmOut, $timeIn, $timeOut, $hours, $status, $existingId]);
+                syncStudentProfileHoursRendered($pdo, (int)$studentId, (string)$username, (string)$studentName, (string)($lrn ?? ''));
                 jsonSuccess(['id' => $existingId, 'hoursRendered' => $hours, 'status' => $status, 'message' => 'DTR entry updated.']);
             } else {
                 $stmt = $pdo->prepare('
@@ -810,6 +811,7 @@ try {
                     $teacherId, $teacherUsername,
                     $shiftDate, $timeIn, $timeOut, $amIn, $amOut, $pmIn, $pmOut, $hours, $status
                 ]);
+                syncStudentProfileHoursRendered($pdo, (int)$studentId, (string)$username, (string)$studentName, (string)($lrn ?? ''));
                 jsonSuccess(['id' => (int)$pdo->lastInsertId(), 'hoursRendered' => $hours, 'status' => $status, 'message' => 'DTR entry recorded.']);
             }
         }
@@ -984,6 +986,8 @@ try {
                 $completedNote,
                 (int)$record['id']
             ]);
+
+            syncStudentProfileHoursRendered($pdo, (int)($record['student_id'] ?? $studentId), (string)($record['username'] ?? $username), (string)($record['student_name'] ?? $studentName), (string)($record['lrn'] ?? ($lrn ?? '')));
 
             logAudit($pdo, $username, $studentId, $isEarlyLeave ? 'EARLY_LEAVE_TIME_OUT' : 'TIME_OUT', 'attendance', (int)$record['id'], 'success', "Student timed out at {$serverTimeFormatted} ({$methodLabel}, Duration: {$durationText})");
 
@@ -1307,6 +1311,8 @@ try {
         $sql = 'UPDATE dtr_records SET ' . implode(', ', $updates) . ' WHERE id = ?';
         $updateStmt = $pdo->prepare($sql);
         $updateStmt->execute($params);
+
+        syncStudentProfileHoursRendered($pdo, (int)($record['student_id'] ?? 0), (string)($record['username'] ?? ''), (string)($record['student_name'] ?? ''), (string)($record['lrn'] ?? ''));
 
         logAudit($pdo, $actor['username'], (int)($actor['userId'] ?? ($actor['id'] ?? 0)), 'UPDATE_DTR', 'attendance', $id, 'success', "Attendance record #{$id} updated by {$actor['username']}");
 

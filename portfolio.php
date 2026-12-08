@@ -338,38 +338,68 @@ try {
         $requiredTeacherActs = array_filter($teacherActivities, fn($a) => (bool)$a['required_for_clearance']);
         $approvedRequiredTeacherActs = array_filter($requiredTeacherActs, fn($a) => ($a['submission_status'] === 'approved'));
 
-        // 4. Attendance & DTR
-        $dtrStmt = $pdo->prepare("
-            SELECT 
-                COUNT(*) as total_days,
-                COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, '')) != 'absent' THEN hours_rendered ELSE 0 END), 0) as total_hours,
-                SUM(CASE WHEN status IN ('Present', 'present') THEN 1 ELSE 0 END) as present_count,
-                SUM(CASE WHEN status IN ('Late', 'late') THEN 1 ELSE 0 END) as late_count,
-                SUM(CASE WHEN status IN ('Absent', 'absent') THEN 1 ELSE 0 END) as absent_count
-            FROM dtr_records
-            WHERE username = ? OR student_name = ?
-        ");
-        $dtrStmt->execute([$studentUsername, $profile['full_name']]);
-        $attendance = $dtrStmt->fetch(PDO::FETCH_ASSOC) ?: [
-            'total_days' => 0, 'total_hours' => 0, 'present_count' => 0, 'late_count' => 0, 'absent_count' => 0
-        ];
+        // 4. Attendance & DTR (match all student identifiers and compute effective shift hours)
+        $profileUserId = (int)($profile['user_id'] ?? 0);
+        $profileEmail  = trim((string)($profile['email'] ?? ($profile['user_email'] ?? '')));
+        $profileLrn    = trim((string)($profile['lrn'] ?? ''));
 
-        // Specific DTR shift logs for Appendix A audit view (chronological)
         $shiftsStmt = $pdo->prepare("
             SELECT id, shift_date, time_in, time_out, am_time_in, am_time_out, pm_time_in, pm_time_out,
-                   hours_rendered, status, supervisor_status, teacher_status, location_in, verification_method, remarks as notes
+                   total_duration, hours_rendered, status, supervisor_status, teacher_status, location_in, verification_method, remarks as notes
             FROM dtr_records
-            WHERE student_id = ? OR username = ? OR student_name = ?
+            WHERE (? > 0 AND student_id = ?)
+               OR (? > 0 AND student_id = ?)
+               OR (? != '' AND LOWER(TRIM(COALESCE(username, ''))) = LOWER(TRIM(?)))
+               OR (? != '' AND LOWER(TRIM(COALESCE(username, ''))) = LOWER(TRIM(?)))
+               OR (? != '' AND LOWER(TRIM(COALESCE(student_name, ''))) = LOWER(TRIM(?)))
+               OR (? != '' AND lrn = ?)
+            GROUP BY id
             ORDER BY shift_date ASC, id ASC
         ");
-        $shiftsStmt->execute([$studentId, $studentUsername, $profile['full_name']]);
-        $shiftRecords = $shiftsStmt->fetchAll(PDO::FETCH_ASSOC);
+        $shiftsStmt->execute([
+            $studentId, $studentId,
+            $profileUserId, $profileUserId,
+            $studentUsername, $studentUsername,
+            $profileEmail, $profileEmail,
+            $profile['full_name'] ?? '', $profile['full_name'] ?? '',
+            $profileLrn, $profileLrn
+        ]);
+        $rawShifts = $shiftsStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        // Fallback hours if profile has hours
-        $totalHours = (float)$attendance['total_hours'];
-        if ($totalHours <= 0 && !empty($profile['hours_rendered'])) {
-            $totalHours = (float)$profile['hours_rendered'];
+        $shiftRecords = [];
+        $totalHours = 0.0;
+        $presentCount = 0;
+        $lateCount = 0;
+        $absentCount = 0;
+        foreach ($rawShifts as $sr) {
+            if (isWeekendAutoAbsentDtrRow($sr)) {
+                continue;
+            }
+            $stLower = strtolower(trim((string)($sr['status'] ?? '')));
+            $effHrs = computeEffectiveDtrHours($sr);
+            $sr['hours_rendered'] = number_format($effHrs, 2, '.', '');
+            $sr['hoursRendered'] = $effHrs;
+            $totalHours += $effHrs;
+            if ($stLower === 'absent') {
+                $absentCount++;
+            } elseif ($stLower === 'late') {
+                $lateCount++;
+            } else {
+                $presentCount++;
+            }
+            $shiftRecords[] = $sr;
         }
+        $totalHours = round($totalHours, 2);
+        if ($totalHours <= 0 && !empty($profile['hours_rendered'])) {
+            $totalHours = round((float)$profile['hours_rendered'], 2);
+        }
+        $attendance = [
+            'total_days'    => count($shiftRecords),
+            'total_hours'   => $totalHours,
+            'present_count' => $presentCount,
+            'late_count'    => $lateCount,
+            'absent_count'  => $absentCount
+        ];
 
         // 5. Evaluation & Final Grade
         $fgStmt = $pdo->prepare('SELECT * FROM final_grades WHERE student_id = ? ORDER BY updated_at DESC LIMIT 1');
@@ -834,10 +864,10 @@ try {
                 $stuUsername = !empty($targetUsername) ? $targetUsername : 'student';
             }
 
-            // Enforce 80 hours rule
-            $hoursStmt = $pdo->prepare("SELECT COALESCE(SUM(hours_rendered), 0) FROM dtr_records WHERE (student_id = ? OR username = ?) AND LOWER(COALESCE(status, '')) != 'absent'");
-            $hoursStmt->execute([$stuId, $stuUsername]);
-            $completedHours = (float)$hoursStmt->fetchColumn();
+            // Enforce 80 hours rule using complete student identity match
+            $completedHours = $spData
+                ? getSingleStudentRenderedHours($pdo, $spData)
+                : getSingleStudentRenderedHours($pdo, ['id' => $stuId, 'username' => $stuUsername]);
             if (!in_array($actorRole, ['admin', 'teacher'], true) && $completedHours < 80.0) {
                 $roundedHours = round($completedHours, 2);
                 jsonError("My Reflection is locked until you have rendered at least 80 immersion hours ({$roundedHours} / 80 hours completed).", 403);
@@ -1010,10 +1040,8 @@ try {
             }
             $req1Met = ($docsApprovedCount >= count($requiredDocs));
 
-            // 2. 80 DTR hours completed and verified
-            $dtrStmt = $pdo->prepare("SELECT COALESCE(SUM(hours_rendered), 0) FROM dtr_records WHERE (username = ? OR student_name = ?) AND LOWER(COALESCE(status, '')) != 'absent' AND (status = 'Approved' OR status = 'Present' OR supervisor_status = 'approved' OR teacher_status = 'verified')");
-            $dtrStmt->execute([$student['username'] ?? '', $student['full_name']]);
-            $hours = (float)$dtrStmt->fetchColumn();
+            // 2. 80 DTR hours completed across non-absent shifts
+            $hours = getSingleStudentRenderedHours($pdo, $student);
             $req2Met = ($hours >= 80.0);
 
             // 3. Daily learning journals submitted

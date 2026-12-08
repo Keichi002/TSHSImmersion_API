@@ -310,7 +310,7 @@ try {
                     (sp.teacher_id = ? AND sp.teacher_id > 0) 
                     OR (sp.teacher_username = ? AND sp.teacher_username != "")
                     OR (? != "" AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
-                    OR (? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)))
+                    OR (? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))
                 )
                 AND (sp.full_name != ? OR ? = "")
                 GROUP BY sp.id
@@ -324,6 +324,9 @@ try {
                 $teacherName,
                 $teacherSection,
                 $teacherSection,
+                $teacherTrack,
+                $teacherTrack,
+                $teacherTrack,
                 $teacherName,
                 $teacherName
             ]);

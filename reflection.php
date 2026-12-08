@@ -121,10 +121,20 @@ try {
                 if (empty($username)) $username = $row['username'] ?? 'student';
             }
         }
+        $spHoursRef = ['id' => $studentId, 'username' => $username];
+        try {
+            $spRefStmt = $pdo->prepare('SELECT sp.*, u.username AS portal_username FROM student_profiles sp LEFT JOIN users u ON u.id = sp.user_id WHERE sp.id = ? LIMIT 1');
+            $spRefStmt->execute([$studentId]);
+            if ($spRefRow = $spRefStmt->fetch(PDO::FETCH_ASSOC)) {
+                $spHoursRef = $spRefRow;
+                if (empty($spHoursRef['portal_username']) && $username !== '') {
+                    $spHoursRef['portal_username'] = $username;
+                }
+            }
+        } catch (Throwable $e) {}
+
         if (!in_array($actorRole, ['admin', 'teacher'], true)) {
-            $hoursStmt = $pdo->prepare("SELECT COALESCE(SUM(hours_rendered), 0) FROM dtr_records WHERE (student_id = ? OR username = ?) AND LOWER(COALESCE(status, '')) != 'absent'");
-            $hoursStmt->execute([$studentId, $username]);
-            $completedHours = (float)$hoursStmt->fetchColumn();
+            $completedHours = getSingleStudentRenderedHours($pdo, $spHoursRef);
             if ($completedHours < 80.0) {
                 $roundedHours = round($completedHours, 2);
                 jsonError("My Reflection is locked until you have rendered at least 80 immersion hours ({$roundedHours} / 80 hours completed).", 403);

@@ -104,11 +104,18 @@ try {
         
 
         $hoursQuery = $pdo->query("
-            SELECT COALESCE(SUM(hours_rendered), 0) as total_hours 
-            FROM dtr_records 
-            WHERE status IN ('Present', 'Approved', 'Completed') OR teacher_status = 'verified'
+            SELECT id, status, shift_date, time_in, time_out, total_duration, hours_rendered
+            FROM dtr_records
+            WHERE LOWER(TRIM(COALESCE(status, ''))) != 'absent'
         ");
-        $totalHoursRendered = (float)($hoursQuery->fetchColumn() ?: 0);
+        $totalHoursRendered = 0.0;
+        if ($hoursQuery) {
+            foreach ($hoursQuery->fetchAll(PDO::FETCH_ASSOC) as $hrRow) {
+                if (isWeekendAutoAbsentDtrRow($hrRow)) continue;
+                $totalHoursRendered += computeEffectiveDtrHours($hrRow);
+            }
+        }
+        $totalHoursRendered = round($totalHoursRendered, 2);
         $expectedTotalHours = $totalStudents * 80;
         $studentProgressPct = min(100, max(0, round(($totalHoursRendered / max(1, $expectedTotalHours)) * 100)));
         if ($studentProgressPct === 0 && $totalHoursRendered > 0) $studentProgressPct = 10;

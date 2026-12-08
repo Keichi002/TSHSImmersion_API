@@ -55,12 +55,17 @@ try {
             }
         }
     }
-    if ($teacherSection !== '') {
-        $arStmt = $pdo->prepare('SELECT strand_code FROM academic_records WHERE section_name = ? LIMIT 1');
-        $arStmt->execute([$teacherSection]);
+    if ($teacherTrack === '' && $teacherSection !== '') {
+        if ($teacherName !== '') {
+            $arStmt = $pdo->prepare('SELECT strand_code FROM academic_records WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND LOWER(TRIM(COALESCE(teacher_name, ""))) = LOWER(TRIM(?)) LIMIT 1');
+            $arStmt->execute([$teacherSection, $teacherName]);
+        } else {
+            $arStmt = $pdo->prepare('SELECT strand_code FROM academic_records WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) LIMIT 1');
+            $arStmt->execute([$teacherSection]);
+        }
         $arTrack = $arStmt->fetchColumn();
         if (!empty($arTrack)) {
-            $teacherTrack = $arTrack;
+            $teacherTrack = trim((string)$arTrack);
         }
     }
     if ($teacherTrack === '' && $teacherName !== '') {

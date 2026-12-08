@@ -11,60 +11,85 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 }
 
 /**
- * Resolve the active teacher/adviser assigned to a section across any strand.
+ * Normalize a track/strand code for consistent case- and space-insensitive matching.
  */
-function resolveSectionTeacherName(PDO $pdo, string $sectionName, string $preferredTeacher = ''): string
+function normalizeAcademicStrandKey(string $strand): string
 {
+    return strtolower(preg_replace('/\s+/', '', trim($strand)) ?? '');
+}
+
+/**
+ * Resolve the active teacher/adviser assigned to a specific strand + section.
+ */
+function resolveSectionTeacherName(PDO $pdo, string $strandCode, string $sectionName, string $preferredTeacher = ''): string
+{
+    $cleanStrand = trim($strandCode);
+    $normStrand = normalizeAcademicStrandKey($cleanStrand);
     $cleanSection = trim($sectionName);
     $cleanPreferred = trim($preferredTeacher);
 
     if ($cleanSection !== '') {
         $tStmt = $pdo->prepare(
-            "SELECT full_name FROM users
+            "SELECT full_name, COALESCE(track, '') AS track FROM users
              WHERE role IN ('teacher', 'adviser')
                AND LOWER(TRIM(COALESCE(section_assignment, ''))) = LOWER(TRIM(?))
-               AND status = 'active'
-             LIMIT 1"
+               AND status = 'active'"
         );
         $tStmt->execute([$cleanSection]);
-        $foundTeacher = trim((string)($tStmt->fetchColumn() ?: ''));
-        if ($foundTeacher !== '') {
-            return $foundTeacher;
+        $candidates = $tStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($candidates as $cand) {
+            $candTrack = normalizeAcademicStrandKey((string)($cand['track'] ?? ''));
+            if ($normStrand !== '' && $candTrack !== '' && $candTrack === $normStrand) {
+                return trim((string)$cand['full_name']);
+            }
+            if ($normStrand === '' && $candTrack === '') {
+                return trim((string)$cand['full_name']);
+            }
         }
 
-        // Fall back to an active teacher already placed on the same section under any strand
-        $siblingStmt = $pdo->prepare(
-            "SELECT u.full_name
-             FROM academic_records ar
-             INNER JOIN users u
-               ON u.role IN ('teacher', 'adviser')
-              AND u.status = 'active'
-              AND (
-                  LOWER(TRIM(u.full_name)) = LOWER(TRIM(ar.teacher_name))
-                  OR LOWER(TRIM(u.username)) = LOWER(TRIM(ar.teacher_name))
-              )
-             WHERE LOWER(TRIM(ar.section_name)) = LOWER(TRIM(?))
-               AND TRIM(COALESCE(ar.teacher_name, '')) != ''
-             ORDER BY ar.id ASC
-             LIMIT 1"
-        );
-        $siblingStmt->execute([$cleanSection]);
-        $siblingTeacher = trim((string)($siblingStmt->fetchColumn() ?: ''));
-        if ($siblingTeacher !== '') {
-            return $siblingTeacher;
+        // Fall back to an active teacher placed on another school year of the SAME strand + section
+        if ($cleanStrand !== '') {
+            $siblingStmt = $pdo->prepare(
+                "SELECT u.full_name, COALESCE(u.track, '') AS track
+                 FROM academic_records ar
+                 INNER JOIN users u
+                   ON u.role IN ('teacher', 'adviser')
+                  AND u.status = 'active'
+                  AND (
+                      LOWER(TRIM(u.full_name)) = LOWER(TRIM(ar.teacher_name))
+                      OR LOWER(TRIM(u.username)) = LOWER(TRIM(ar.teacher_name))
+                  )
+                 WHERE LOWER(REPLACE(TRIM(ar.strand_code), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', ''))
+                   AND LOWER(TRIM(ar.section_name)) = LOWER(TRIM(?))
+                   AND TRIM(COALESCE(ar.teacher_name, '')) != ''
+                 ORDER BY ar.id ASC"
+            );
+            $siblingStmt->execute([$cleanStrand, $cleanSection]);
+            foreach ($siblingStmt->fetchAll(PDO::FETCH_ASSOC) as $sib) {
+                $sibTrack = normalizeAcademicStrandKey((string)($sib['track'] ?? ''));
+                if ($sibTrack === '' || $sibTrack === $normStrand) {
+                    return trim((string)$sib['full_name']);
+                }
+            }
         }
     }
 
     if ($cleanPreferred !== '') {
         $vStmt = $pdo->prepare(
-            "SELECT full_name FROM users
+            "SELECT full_name, COALESCE(track, '') AS track FROM users
              WHERE role IN ('teacher', 'adviser')
                AND (LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(username)) = LOWER(TRIM(?)))
                AND status = 'active'
              LIMIT 1"
         );
         $vStmt->execute([$cleanPreferred, $cleanPreferred]);
-        return trim((string)($vStmt->fetchColumn() ?: ''));
+        $vRow = $vStmt->fetch(PDO::FETCH_ASSOC);
+        if ($vRow) {
+            $vTrack = normalizeAcademicStrandKey((string)($vRow['track'] ?? ''));
+            if ($normStrand === '' || $vTrack === '' || $vTrack === $normStrand) {
+                return trim((string)$vRow['full_name']);
+            }
+        }
     }
 
     return '';
@@ -137,19 +162,19 @@ try {
             $strandFullName = $rec ? $rec['strand_name'] : $strandCode;
             $schoolYear = $rec ? $rec['school_year'] : '2026-2027';
 
-            // Find teacher adviser strictly from DB (must be an active teacher/adviser in users)
+            // Find teacher adviser strictly from DB (must be an active teacher/adviser in users for this strand+section)
             $rawTeacher = trim($rec['teacher_name'] ?? '');
-            $teacherName = resolveSectionTeacherName($pdo, $secName, $rawTeacher);
+            $recStrandCode = trim((string)($rec['strand_code'] ?? $strand));
+            $teacherName = resolveSectionTeacherName($pdo, $recStrandCode, $secName, $rawTeacher);
             if ($rawTeacher !== '' && $teacherName === '') {
                 $teacherName = '';
             }
 
-            // Query students strictly from database (active student accounts only)
+            // Query students strictly from database (active student accounts matching this strand + section)
             $students = [];
             if ($secName !== '') {
                 $spStmt = $pdo->prepare("
-                    SELECT sp.id, sp.user_id, sp.full_name, sp.lrn, sp.gender, sp.company_assignment,
-                           (SELECT COALESCE(SUM(hours_rendered), 0) FROM dtr_records WHERE (student_id = sp.user_id OR student_id = sp.id) AND status IN ('verified', 'approved')) as rendered_dtr
+                    SELECT sp.*, u.username AS portal_username
                     FROM student_profiles sp
                     INNER JOIN users u ON (u.id = sp.user_id OR (u.role = 'student' AND (
                         (sp.email IS NOT NULL AND sp.email != '' AND LOWER(TRIM(sp.email)) = LOWER(TRIM(u.email)))
@@ -158,20 +183,26 @@ try {
                     )))
                     WHERE u.role = 'student' AND u.status = 'active' AND sp.status = 'active'
                       AND LOWER(TRIM(sp.section)) = LOWER(TRIM(?))
+                      AND (
+                          ? = ''
+                          OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ''), TRIM(sp.track), '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', ''))
+                          OR LOWER(REPLACE(TRIM(COALESCE(sp.track, '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', ''))
+                      )
                     GROUP BY sp.id
                     ORDER BY sp.full_name ASC
                 ");
-                $spStmt->execute([$secName]);
+                $spStmt->execute([$secName, $recStrandCode, $recStrandCode, $recStrandCode]);
                 $spRows = $spStmt->fetchAll(PDO::FETCH_ASSOC);
-                foreach ($spRows as $sp) {
-                    $rend = (int)($sp['rendered_dtr'] ?? 0);
+                $hoursMap = getStudentRenderedHoursMap($pdo, $spRows);
+                foreach ($spRows as $idx => $sp) {
+                    $rend = round((float)($hoursMap[$idx] ?? 0), 2);
                     $comp = trim($sp['company_assignment'] ?? '');
                     if ($comp === '' || strtolower($comp) === 'not assigned') {
                         $comp = 'Not yet placed';
                     }
                     $sex = strtoupper(substr(trim($sp['gender'] ?? 'M'), 0, 1));
                     if ($sex !== 'F') $sex = 'M';
-                    $status = $rend >= $reqHours ? 'Completed' : ($rend === 0 ? 'Pending' : 'Ongoing');
+                    $status = $rend >= $reqHours ? 'Completed' : ($rend === 0.0 ? 'Pending' : 'Ongoing');
                     $students[] = [
                         'id' => (int)$sp['id'],
                         'lrn' => $sp['lrn'] ?: (string)(136512300000 + (int)$sp['id']),
@@ -210,6 +241,7 @@ try {
                 jsonError('Academic record not found.', 404);
             }
             $secKey = strtolower(trim($row['section_name']));
+            $rowStrand = trim((string)($row['strand_code'] ?? ''));
             $stCount = 0;
             try {
                 $cStmt = $pdo->prepare("
@@ -222,13 +254,18 @@ try {
                     )))
                     WHERE u.role = 'student' AND u.status = 'active' AND sp.status = 'active'
                       AND LOWER(TRIM(sp.section)) = ?
+                      AND (
+                          ? = ''
+                          OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ''), TRIM(sp.track), '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', ''))
+                          OR LOWER(REPLACE(TRIM(COALESCE(sp.track, '')), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', ''))
+                      )
                 ");
-                $cStmt->execute([$secKey]);
+                $cStmt->execute([$secKey, $rowStrand, $rowStrand, $rowStrand]);
                 $stCount = (int)$cStmt->fetchColumn();
             } catch (Throwable $e) {}
 
             $rawTeacher = trim($row['teacher_name'] ?? '');
-            $teacherName = resolveSectionTeacherName($pdo, (string)($row['section_name'] ?? ''), $rawTeacher);
+            $teacherName = resolveSectionTeacherName($pdo, $rowStrand, (string)($row['section_name'] ?? ''), $rawTeacher);
 
             jsonSuccess([
                 'id' => (int)$row['id'],
@@ -284,11 +321,13 @@ try {
             ");
         } catch (Throwable $e) {}
 
-        // Fetch actual student counts per section (active student accounts only)
+        // Fetch actual student counts per strand + section (active student accounts only)
         $countsMap = [];
         try {
             $cRows = $pdo->query("
-                SELECT LOWER(TRIM(sp.section)) as sec, COUNT(DISTINCT sp.id) as cnt
+                SELECT DISTINCT sp.id, LOWER(TRIM(sp.section)) as sec,
+                       COALESCE(NULLIF(TRIM(sp.strand), ''), TRIM(sp.track), '') as primary_strand,
+                       COALESCE(TRIM(sp.track), '') as track_val
                 FROM student_profiles sp
                 INNER JOIN users u ON (u.id = sp.user_id OR (u.role = 'student' AND (
                     (sp.email IS NOT NULL AND sp.email != '' AND LOWER(TRIM(sp.email)) = LOWER(TRIM(u.email)))
@@ -297,55 +336,85 @@ try {
                 )))
                 WHERE u.role = 'student' AND u.status = 'active' AND sp.status = 'active'
                   AND sp.section IS NOT NULL AND TRIM(sp.section) != ''
-                GROUP BY LOWER(TRIM(sp.section))
             ")->fetchAll(PDO::FETCH_ASSOC);
+            $seenIdsPerKey = [];
             foreach ($cRows as $cr) {
-                $countsMap[strtolower($cr['sec'])] = (int)$cr['cnt'];
+                $sid = (int)$cr['id'];
+                $secK = strtolower(trim((string)($cr['sec'] ?? '')));
+                $strK1 = normalizeAcademicStrandKey((string)($cr['primary_strand'] ?? ''));
+                $strK2 = normalizeAcademicStrandKey((string)($cr['track_val'] ?? ''));
+                $keys = [];
+                if ($strK1 !== '') $keys[] = $strK1 . '::' . $secK;
+                if ($strK2 !== '' && $strK2 !== $strK1) $keys[] = $strK2 . '::' . $secK;
+                foreach ($keys as $compKey) {
+                    if (!isset($seenIdsPerKey[$compKey][$sid])) {
+                        $seenIdsPerKey[$compKey][$sid] = true;
+                        $countsMap[$compKey] = ($countsMap[$compKey] ?? 0) + 1;
+                    }
+                }
             }
         } catch (Throwable $e) {}
 
-        // Fetch valid active teachers by section assignment and name
-        $teachersMap = [];
+        // Fetch valid active teachers keyed strictly by (track/strand + section)
+        $teachersByStrandSec = [];
         $activeTeacherNames = [];
-        $sectionRecordsTeacherMap = [];
+        $activeTeacherTracks = [];
+        $sameStrandRecordsTeacherMap = [];
         try {
-            $tRows = $pdo->query("SELECT TRIM(section_assignment) as sec, full_name, username FROM users WHERE role IN ('teacher', 'adviser') AND status = 'active'")->fetchAll(PDO::FETCH_ASSOC);
+            $tRows = $pdo->query("SELECT TRIM(COALESCE(track, '')) as trk, TRIM(section_assignment) as sec, full_name, username FROM users WHERE role IN ('teacher', 'adviser') AND status = 'active'")->fetchAll(PDO::FETCH_ASSOC);
             foreach ($tRows as $tr) {
-                if (!empty($tr['sec'])) {
-                    $teachersMap[strtolower($tr['sec'])] = $tr['full_name'];
+                $tTrkKey = normalizeAcademicStrandKey((string)($tr['trk'] ?? ''));
+                $tSecKey = strtolower(trim((string)($tr['sec'] ?? '')));
+                if ($tSecKey !== '') {
+                    $teachersByStrandSec[$tTrkKey . '::' . $tSecKey] = $tr['full_name'];
                 }
                 if (!empty($tr['full_name'])) {
-                    $activeTeacherNames[strtolower(trim($tr['full_name']))] = $tr['full_name'];
+                    $fnKey = strtolower(trim($tr['full_name']));
+                    $activeTeacherNames[$fnKey] = $tr['full_name'];
+                    $activeTeacherTracks[$fnKey] = $tTrkKey;
                 }
                 if (!empty($tr['username'])) {
-                    $activeTeacherNames[strtolower(trim($tr['username']))] = $tr['full_name'];
+                    $unKey = strtolower(trim($tr['username']));
+                    $activeTeacherNames[$unKey] = $tr['full_name'];
+                    $activeTeacherTracks[$unKey] = $tTrkKey;
                 }
             }
 
-            // Cross-strand fallback: inherit active teacher placed on the same section in another strand
-            $arTeacherRows = $pdo->query("SELECT TRIM(section_name) AS sec, TRIM(teacher_name) AS tname FROM academic_records WHERE TRIM(COALESCE(teacher_name, '')) != '' ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC);
+            // Same-strand fallback only: reuse active teacher assigned to another SY of the SAME strand + section
+            $arTeacherRows = $pdo->query("SELECT TRIM(strand_code) AS sc, TRIM(section_name) AS sec, TRIM(teacher_name) AS tname FROM academic_records WHERE TRIM(COALESCE(teacher_name, '')) != '' ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC);
             foreach ($arTeacherRows as $arRow) {
-                $arSecKey = strtolower(trim($arRow['sec'] ?? ''));
-                $arTKey = strtolower(trim($arRow['tname'] ?? ''));
-                if ($arSecKey !== '' && $arTKey !== '' && !isset($sectionRecordsTeacherMap[$arSecKey]) && isset($activeTeacherNames[$arTKey])) {
-                    $sectionRecordsTeacherMap[$arSecKey] = $activeTeacherNames[$arTKey];
+                $arStrandKey = normalizeAcademicStrandKey((string)($arRow['sc'] ?? ''));
+                $arSecKey = strtolower(trim((string)($arRow['sec'] ?? '')));
+                $arTKey = strtolower(trim((string)($arRow['tname'] ?? '')));
+                $compKey = $arStrandKey . '::' . $arSecKey;
+                if ($arStrandKey !== '' && $arSecKey !== '' && $arTKey !== '' && !isset($sameStrandRecordsTeacherMap[$compKey]) && isset($activeTeacherNames[$arTKey])) {
+                    $candTrack = $activeTeacherTracks[$arTKey] ?? '';
+                    if ($candTrack === '' || $candTrack === $arStrandKey) {
+                        $sameStrandRecordsTeacherMap[$compKey] = $activeTeacherNames[$arTKey];
+                    }
                 }
             }
         } catch (Throwable $e) {}
 
         // Map real database records
-        $data = array_map(function($r) use ($countsMap, $teachersMap, $sectionRecordsTeacherMap, $activeTeacherNames, $pdo) {
-            $secKey = strtolower(trim($r['section_name']));
+        $data = array_map(function($r) use ($countsMap, $teachersByStrandSec, $sameStrandRecordsTeacherMap, $activeTeacherNames, $activeTeacherTracks, $pdo) {
+            $strandKey = normalizeAcademicStrandKey((string)($r['strand_code'] ?? ''));
+            $secKey = strtolower(trim((string)($r['section_name'] ?? '')));
+            $compKey = $strandKey . '::' . $secKey;
             $rawTeacher = trim($r['teacher_name'] ?? '');
+            $rawTKey = strtolower($rawTeacher);
 
-            // Ensure assigned teacher is currently an active user with role teacher/adviser
+            // Ensure assigned teacher belongs to this exact strand + section (or has matching track / blank track)
             $teacher = '';
-            if (isset($teachersMap[$secKey])) {
-                $teacher = $teachersMap[$secKey];
-            } elseif ($rawTeacher !== '' && isset($activeTeacherNames[strtolower($rawTeacher)])) {
-                $teacher = $activeTeacherNames[strtolower($rawTeacher)];
-            } elseif (isset($sectionRecordsTeacherMap[$secKey])) {
-                $teacher = $sectionRecordsTeacherMap[$secKey];
+            if (isset($teachersByStrandSec[$compKey])) {
+                $teacher = $teachersByStrandSec[$compKey];
+            } elseif ($rawTeacher !== '' && isset($activeTeacherNames[$rawTKey])) {
+                $candTrack = $activeTeacherTracks[$rawTKey] ?? '';
+                if ($candTrack === '' || $candTrack === $strandKey) {
+                    $teacher = $activeTeacherNames[$rawTKey];
+                }
+            } elseif (isset($sameStrandRecordsTeacherMap[$compKey])) {
+                $teacher = $sameStrandRecordsTeacherMap[$compKey];
             }
 
             if ($teacher !== '' && strcasecmp($rawTeacher, $teacher) !== 0) {
@@ -353,13 +422,13 @@ try {
                     $pdo->prepare('UPDATE academic_records SET teacher_name = ? WHERE id = ?')->execute([$teacher, (int)$r['id']]);
                 } catch (Throwable $e) {}
             } elseif ($teacher === '' && $rawTeacher !== '') {
-                // Automatically clean up deleted/inactive teacher from database
+                // Clean up stale, deleted, or cross-strand mismatched teacher from database
                 try {
                     $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE id = ?')->execute([(int)$r['id']]);
                 } catch (Throwable $e) {}
             }
 
-            $stCount = $countsMap[$secKey] ?? 0;
+            $stCount = $countsMap[$compKey] ?? 0;
 
             return [
                 'id' => (int)$r['id'],
@@ -391,8 +460,8 @@ try {
         $requiredHours = (int)($input['requiredHours'] ?? $input['required_hours'] ?? 80);
         $status = trim($input['status'] ?? 'active');
 
-        // Automatically assign active teacher from section_assignment or sibling strand records with same section
-        $teacherName = resolveSectionTeacherName($pdo, $sectionName, $teacherName);
+        // Assign active teacher scoped to this strand + section
+        $teacherName = resolveSectionTeacherName($pdo, $strandCode, $sectionName, $teacherName);
 
         if ($strandCode === '' || $strandName === '' || $sectionName === '') {
             jsonError('Strand Code, Strand Name, and Section Name are required.');
@@ -419,10 +488,10 @@ try {
         $stmt->execute([$strandCode, $strandName, $sectionName, $teacherName ?: null, $schoolYear, $requiredHours, $status]);
         $newId = (int)$pdo->lastInsertId();
 
-        if ($teacherName !== '' && $sectionName !== '') {
+        if ($teacherName !== '' && $strandCode !== '' && $sectionName !== '') {
             try {
-                $pdo->prepare("UPDATE academic_records SET teacher_name = ? WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND TRIM(COALESCE(teacher_name, '')) = ''")
-                    ->execute([$teacherName, $sectionName]);
+                $pdo->prepare("UPDATE academic_records SET teacher_name = ? WHERE LOWER(REPLACE(TRIM(strand_code), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')) AND LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND TRIM(COALESCE(teacher_name, '')) = ''")
+                    ->execute([$teacherName, $strandCode, $sectionName]);
             } catch (Throwable $e) {}
         }
 
@@ -476,8 +545,8 @@ try {
         $requiredHours = (int)($input['requiredHours'] ?? $input['required_hours'] ?? $existing['required_hours']);
         $status = trim($input['status'] ?? $existing['status']);
 
-        // Automatically assign active teacher from section_assignment or sibling strand records with same section
-        $teacherName = resolveSectionTeacherName($pdo, $sectionName, $teacherName);
+        // Assign active teacher scoped to this strand + section
+        $teacherName = resolveSectionTeacherName($pdo, $strandCode, $sectionName, $teacherName);
 
         // Duplicate check on update if section name, strand, or school year conflicts with another record
         $dupCheckStmt = $pdo->prepare('
@@ -500,10 +569,10 @@ try {
         ');
         $updateStmt->execute([$strandCode, $strandName, $sectionName, $teacherName ?: null, $schoolYear, $requiredHours, $status, $id]);
 
-        if ($teacherName !== '' && $sectionName !== '') {
+        if ($teacherName !== '' && $strandCode !== '' && $sectionName !== '') {
             try {
-                $pdo->prepare("UPDATE academic_records SET teacher_name = ? WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND TRIM(COALESCE(teacher_name, '')) = ''")
-                    ->execute([$teacherName, $sectionName]);
+                $pdo->prepare("UPDATE academic_records SET teacher_name = ? WHERE LOWER(REPLACE(TRIM(strand_code), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')) AND LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND TRIM(COALESCE(teacher_name, '')) = ''")
+                    ->execute([$teacherName, $strandCode, $sectionName]);
             } catch (Throwable $e) {}
         }
 
