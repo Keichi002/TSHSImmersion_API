@@ -271,12 +271,86 @@ try {
 
         $nonEmptyExpr = "(COALESCE(sis.date_of_birth,'') != '' OR COALESCE(sis.email_address,'') != '' OR COALESCE(sis.cellphone_number,'') != '' OR COALESCE(sis.career_path,'') != '' OR COALESCE(sis.immersion_expectations,'') != '' OR COALESCE(sis.permanent_address,'') != '')";
 
+        $cleanField = static function ($val): string {
+            $s = trim((string)($val ?? ''));
+            if ($s === '') return '';
+            if (in_array(strtolower($s), ['not provided', 'not set', 'n/a', 'na', 'none', 'null', '-', '—', 'unassigned', 'not assigned'], true)) {
+                return '';
+            }
+            return $s;
+        };
+
+        $normalizeSex = static function ($val) use ($cleanField): string {
+            $s = strtolower($cleanField($val));
+            if ($s === 'm' || $s === 'male') return 'Male';
+            if ($s === 'f' || $s === 'female') return 'Female';
+            return '';
+        };
+
+        $normalizeCivilStatus = static function ($val) use ($cleanField): string {
+            $s = strtolower($cleanField($val));
+            return match ($s) {
+                'single' => 'Single',
+                'married' => 'Married',
+                'widowed' => 'Widowed',
+                'separated' => 'Separated',
+                default => '',
+            };
+        };
+
+        $computeAgeFromDob = static function (string $dobStr): ?int {
+            if ($dobStr === '') return null;
+            try {
+                $ts = strtotime($dobStr);
+                if ($ts === false) return null;
+                $birth = (new DateTimeImmutable('@' . $ts))->setTimezone(new DateTimeZone('Asia/Manila'));
+                $now = new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
+                $age = (int)$birth->diff($now)->y;
+                return ($age >= 10 && $age <= 99) ? $age : null;
+            } catch (Throwable $e) {
+                return null;
+            }
+        };
+
+        $pickBestFullName = static function (array $candidates) use ($cleanField): string {
+            $best = '';
+            $bestScore = -1;
+            foreach ($candidates as $cand) {
+                $v = $cleanField($cand);
+                if ($v === '' || str_contains($v, '@')) continue;
+                $tokens = array_values(array_filter(preg_split('/\s+/', $v) ?: [], static fn($t) => $t !== ''));
+                $score = (count($tokens) * 100) + strlen($v);
+                if ($score > $bestScore) {
+                    $bestScore = $score;
+                    $best = $v;
+                }
+            }
+            return $best;
+        };
+
+        $joinNameParts = static function ($first, $middle, $last, $suffix) use ($cleanField): string {
+            $f = $cleanField($first);
+            $m = $cleanField($middle);
+            $l = $cleanField($last);
+            $s = $cleanField($suffix);
+            if (strtolower($s) === 'none') $s = '';
+            return trim(implode(' ', array_filter([$f, $m, $l, $s], static fn($p) => $p !== '')));
+        };
+
+        try {
+            ensureStudentProfileNameColumns($pdo);
+        } catch (Throwable $e) {}
+
         $sheet = null;
         $spMeta = [];
+        $rosterMeta = [];
         if ($studentProfileId) {
             $spMetaStmt = $pdo->prepare('
-                SELECT sp.id, sp.user_id, sp.full_name, sp.lrn, sp.email, sp.contact_number,
+                SELECT sp.id, sp.user_id, sp.full_name, sp.first_name, sp.middle_name, sp.last_name, sp.suffix,
+                       sp.lrn, sp.email, sp.contact_number,
                        sp.dob, sp.age, sp.gender, sp.civil_status, sp.place_of_birth, sp.address, sp.guardian,
+                       u.full_name AS user_full_name, u.first_name AS user_first_name, u.middle_name AS user_middle_name,
+                       u.last_name AS user_last_name, u.suffix AS user_suffix,
                        u.email AS user_email, u.contact_number AS user_contact
                 FROM student_profiles sp
                 LEFT JOIN users u ON u.id = sp.user_id
@@ -284,6 +358,25 @@ try {
             ');
             $spMetaStmt->execute([$studentProfileId]);
             $spMeta = $spMetaStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+            // Also check imported roster rows for any additional fields (e.g. gender/contact/name)
+            try {
+                $lrnLook = trim((string)($spMeta['lrn'] ?? ''));
+                $emailLook = trim((string)($spMeta['email'] ?? ($spMeta['user_email'] ?? $hintEmail)));
+                $nameLook = trim((string)($spMeta['full_name'] ?? $hintName));
+                if ($lrnLook !== '' || $emailLook !== '' || $nameLook !== '') {
+                    $rStmt = $pdo->prepare("
+                        SELECT * FROM student_roster_imports
+                        WHERE (? != '' AND TRIM(COALESCE(lrn, '')) = TRIM(?))
+                           OR (? != '' AND LOWER(TRIM(COALESCE(email, ''))) = LOWER(TRIM(?)))
+                           OR (? != '' AND LOWER(TRIM(COALESCE(full_name, ''))) = LOWER(TRIM(?)))
+                        ORDER BY id DESC
+                        LIMIT 1
+                    ");
+                    $rStmt->execute([$lrnLook, $lrnLook, $emailLook, $emailLook, $nameLook, $nameLook]);
+                    $rosterMeta = $rStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+                }
+            } catch (Throwable $e) {}
 
             $matchName = trim((string)($spMeta['full_name'] ?? $hintName));
             $matchUserId = (int)($spMeta['user_id'] ?? 0);
@@ -358,40 +451,90 @@ try {
             }
         }
 
+        // Fallback user record lookup when student_profiles row was not hydrated
+        $userMeta = [];
+        if (empty($spMeta) && ($effectiveUserId > 0 || $effectiveUsername !== '')) {
+            try {
+                if ($effectiveUserId > 0) {
+                    $uMetaStmt = $pdo->prepare('SELECT full_name, first_name, middle_name, last_name, suffix, email, contact_number FROM users WHERE id = ? LIMIT 1');
+                    $uMetaStmt->execute([$effectiveUserId]);
+                } else {
+                    $uMetaStmt = $pdo->prepare('SELECT full_name, first_name, middle_name, last_name, suffix, email, contact_number FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+                    $uMetaStmt->execute([$effectiveUsername]);
+                }
+                $userMeta = $uMetaStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            } catch (Throwable $e) {}
+        }
+
+        $prefillName = $pickBestFullName([
+            $joinNameParts($spMeta['first_name'] ?? '', $spMeta['middle_name'] ?? '', $spMeta['last_name'] ?? '', $spMeta['suffix'] ?? ''),
+            $spMeta['full_name'] ?? '',
+            $joinNameParts($spMeta['user_first_name'] ?? '', $spMeta['user_middle_name'] ?? '', $spMeta['user_last_name'] ?? '', $spMeta['user_suffix'] ?? ''),
+            $spMeta['user_full_name'] ?? '',
+            $joinNameParts($userMeta['first_name'] ?? '', $userMeta['middle_name'] ?? '', $userMeta['last_name'] ?? '', $userMeta['suffix'] ?? ''),
+            $userMeta['full_name'] ?? '',
+            $joinNameParts($rosterMeta['first_name'] ?? '', $rosterMeta['middle_name'] ?? '', $rosterMeta['last_name'] ?? '', $rosterMeta['suffix'] ?? ''),
+            $rosterMeta['full_name'] ?? '',
+            $effectiveFullName,
+            $hintName,
+        ]);
+
+        $prefillDob = $cleanField($spMeta['dob'] ?? ($rosterMeta['dob'] ?? ''));
+        $prefillAgeRaw = !empty($spMeta['age']) ? (int)$spMeta['age'] : null;
+        $prefillAge = ($prefillAgeRaw && $prefillAgeRaw >= 10 && $prefillAgeRaw <= 99)
+            ? $prefillAgeRaw
+            : $computeAgeFromDob($prefillDob);
+        $prefillSex = $normalizeSex($spMeta['gender'] ?? ($rosterMeta['gender'] ?? ($rosterMeta['sex'] ?? '')));
+        $prefillCivil = $normalizeCivilStatus($spMeta['civil_status'] ?? ($rosterMeta['civil_status'] ?? ''));
+        $prefillPob = $cleanField($spMeta['place_of_birth'] ?? ($rosterMeta['place_of_birth'] ?? ''));
+        $prefillGuardian = $cleanField($spMeta['guardian'] ?? ($rosterMeta['guardian'] ?? ''));
+        $prefillAddress = $cleanField($spMeta['address'] ?? ($rosterMeta['address'] ?? ''));
+        $prefillEmail = $cleanField($spMeta['email'] ?? '') ?: ($cleanField($spMeta['user_email'] ?? '') ?: ($cleanField($userMeta['email'] ?? '') ?: ($cleanField($rosterMeta['email'] ?? '') ?: $cleanField($hintEmail))));
+        $prefillPhone = $cleanField($spMeta['contact_number'] ?? '') ?: ($cleanField($spMeta['user_contact'] ?? '') ?: ($cleanField($userMeta['contact_number'] ?? '') ?: $cleanField($rosterMeta['contact_number'] ?? '')));
+        if (str_contains($prefillPhone, '@')) {
+            $prefillPhone = '';
+        }
+
+        $prefill = [
+            'name'              => $prefillName,
+            'date_of_birth'     => $prefillDob,
+            'age'               => $prefillAge !== null ? $prefillAge : '',
+            'sex'               => $prefillSex,
+            'civil_status'      => $prefillCivil,
+            'place_of_birth'    => $prefillPob,
+            'guardian_name'     => $prefillGuardian,
+            'permanent_address' => $prefillAddress,
+            'email_address'     => $prefillEmail,
+            'cellphone_number'  => $prefillPhone,
+        ];
+
         if (!$sheet) {
             jsonSuccess([
                 'exists'    => false,
                 'sheet'     => null,
+                'prefill'   => $prefill,
                 'studentId' => $studentProfileId
             ]);
         }
 
-        // Fill empty personal fields cleanly from student_profiles metadata if missing on sheet
-        if (!empty($spMeta)) {
-            if (!empty($spMeta['full_name'])) {
-                $sheet['name'] = $spMeta['full_name'];
-            }
-            if (empty($sheet['date_of_birth']) && !empty($spMeta['dob'])) $sheet['date_of_birth'] = $spMeta['dob'];
-            if (empty($sheet['age']) && !empty($spMeta['age'])) $sheet['age'] = $spMeta['age'];
-            if (empty($sheet['sex']) && !empty($spMeta['gender'])) $sheet['sex'] = $spMeta['gender'];
-            if (empty($sheet['civil_status']) && !empty($spMeta['civil_status'])) $sheet['civil_status'] = $spMeta['civil_status'];
-            if (empty($sheet['place_of_birth']) && !empty($spMeta['place_of_birth'])) $sheet['place_of_birth'] = $spMeta['place_of_birth'];
-            if (empty($sheet['permanent_address']) && !empty($spMeta['address'])) $sheet['permanent_address'] = $spMeta['address'];
-            if (empty($sheet['guardian_name']) && !empty($spMeta['guardian'])) $sheet['guardian_name'] = $spMeta['guardian'];
-            if (empty($sheet['email_address']) && !empty($spMeta['email'])) $sheet['email_address'] = $spMeta['email'];
-            if (empty($sheet['cellphone_number']) && !empty($spMeta['contact_number'])) $sheet['cellphone_number'] = $spMeta['contact_number'];
-        } elseif ($studentProfileId) {
-            $spNameStmt = $pdo->prepare('SELECT full_name FROM student_profiles WHERE id = ? LIMIT 1');
-            $spNameStmt->execute([$studentProfileId]);
-            $registeredFullName = $spNameStmt->fetchColumn();
-            if (!empty($registeredFullName)) {
-                $sheet['name'] = $registeredFullName;
-            }
+        // Fill empty personal fields cleanly from registered profile/user metadata if missing on sheet
+        if ($prefillName !== '') {
+            $sheet['name'] = $pickBestFullName([$sheet['name'] ?? '', $prefillName]);
         }
+        if ($cleanField($sheet['date_of_birth'] ?? '') === '' && $prefillDob !== '') $sheet['date_of_birth'] = $prefillDob;
+        if (empty($sheet['age']) && $prefillAge !== null) $sheet['age'] = $prefillAge;
+        if ($cleanField($sheet['sex'] ?? '') === '' && $prefillSex !== '') $sheet['sex'] = $prefillSex;
+        if ($cleanField($sheet['civil_status'] ?? '') === '' && $prefillCivil !== '') $sheet['civil_status'] = $prefillCivil;
+        if ($cleanField($sheet['place_of_birth'] ?? '') === '' && $prefillPob !== '') $sheet['place_of_birth'] = $prefillPob;
+        if ($cleanField($sheet['permanent_address'] ?? '') === '' && $prefillAddress !== '') $sheet['permanent_address'] = $prefillAddress;
+        if ($cleanField($sheet['guardian_name'] ?? '') === '' && $prefillGuardian !== '') $sheet['guardian_name'] = $prefillGuardian;
+        if ($cleanField($sheet['email_address'] ?? '') === '' && $prefillEmail !== '') $sheet['email_address'] = $prefillEmail;
+        if ($cleanField($sheet['cellphone_number'] ?? '') === '' && $prefillPhone !== '') $sheet['cellphone_number'] = $prefillPhone;
 
         jsonSuccess([
             'exists'    => true,
             'sheet'     => $sheet,
+            'prefill'   => $prefill,
             'studentId' => $studentProfileId
         ]);
     }
