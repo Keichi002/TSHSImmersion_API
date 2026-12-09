@@ -4,8 +4,6 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/helpers.php';
 
 setCorsHeaders();
-header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
-header('Pragma: no-cache');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
@@ -479,16 +477,9 @@ try {
                 $targetTeacherCtx['id'] = (int)($sessionUser['id'] ?? 0);
                 $targetTeacherCtx['username'] = trim((string)($sessionUser['username'] ?? ''));
             }
-            $effectiveTeacherId = $targetTeacherCtx['id'] > 0 ? (int)$targetTeacherCtx['id'] : $teacherId;
-            $effectiveTeacherUser = $targetTeacherCtx['username'] !== '' ? $targetTeacherCtx['username'] : $teacherUser;
-            $effectiveTeacherName = $targetTeacherCtx['fullName'] !== '' ? $targetTeacherCtx['fullName'] : $teacherName;
             $teacherSection = $targetTeacherCtx['section'];
             $teacherTrack = $targetTeacherCtx['track'];
-            // Only fall back to $sessionRole when the target teacher could not be resolved from DB;
-            // prevents another browser tab's monitor PHPSESSID from overriding an adviser's roster view.
-            $isStrictMonitorRole = ($targetTeacherCtx['id'] > 0)
-                ? (bool)$targetTeacherCtx['isMonitor']
-                : ($targetTeacherCtx['isMonitor'] || in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true));
+            $isStrictMonitorRole = $targetTeacherCtx['isMonitor'] || in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true);
             $requestedScope = strtolower(trim((string)($_GET['scope'] ?? ($_GET['view'] ?? ''))));
 
             if ($isStrictMonitorRole) {
@@ -499,7 +490,7 @@ try {
                     GROUP BY sp.id
                     ORDER BY sp.full_name ASC
                 ");
-                $execParams = array_merge($monScopeParams, [$effectiveTeacherName, $effectiveTeacherName]);
+                $execParams = array_merge($monScopeParams, [$teacherName, $teacherName]);
                 $stmt->execute($execParams);
                 $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
                 jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
@@ -519,7 +510,7 @@ try {
             $stmt = $pdo->prepare($enrichedSelect . "
                 WHERE (
                     (sp.teacher_id = ? AND sp.teacher_id > 0) 
-                    OR (sp.teacher_username IS NOT NULL AND TRIM(sp.teacher_username) != '' AND LOWER(TRIM(sp.teacher_username)) = LOWER(TRIM(?)))
+                    OR (sp.teacher_username = ? AND sp.teacher_username != '')
                     OR (? != '' AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
                     OR ({$monFallbackSql})
                     OR {$sectionMatchSql}
@@ -531,16 +522,16 @@ try {
             ");
             $execParams = array_merge(
                 [
-                    $effectiveTeacherId,
-                    $effectiveTeacherUser,
-                    $effectiveTeacherName,
-                    "%{$effectiveTeacherName}%",
-                    $effectiveTeacherName,
+                    $teacherId,
+                    $teacherUser,
+                    $teacherName,
+                    "%{$teacherName}%",
+                    $teacherName,
                 ],
                 $monFallbackParams,
                 [
-                    $effectiveTeacherId,
-                    $effectiveTeacherUser,
+                    $teacherId,
+                    $teacherUser,
                     $teacherSection,
                     $teacherSection,
                     $teacherTrack,
@@ -548,7 +539,7 @@ try {
                     $teacherTrack,
                 ],
                 $monitoringScopeExtraParams,
-                [$effectiveTeacherName, $effectiveTeacherName]
+                [$teacherName, $teacherName]
             );
             $stmt->execute($execParams);
             $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
@@ -777,33 +768,9 @@ try {
         }
 
         
-        $userExistsStmt = $pdo->prepare('SELECT 1 FROM users WHERE id = ? LIMIT 1');
-        $isOrphanStudentProfile = function (array $row) use ($userExistsStmt): bool {
-            if (strtolower(trim((string)($row['status'] ?? 'active'))) !== 'active') {
-                return true;
-            }
-            $uId = (int)($row['user_id'] ?? 0);
-            if ($uId > 0) {
-                $userExistsStmt->execute([$uId]);
-                return !$userExistsStmt->fetchColumn();
-            }
-            $tId = (int)($row['teacher_id'] ?? 0);
-            if ($tId > 0) {
-                $userExistsStmt->execute([$tId]);
-                return !$userExistsStmt->fetchColumn();
-            }
-            return false;
-        };
-
-        $lrnStmt = $pdo->prepare('SELECT id, full_name, lrn, email, user_id, teacher_id, teacher_username, status, created_at FROM student_profiles WHERE lrn = ? LIMIT 1');
+        $lrnStmt = $pdo->prepare('SELECT id, full_name, teacher_id, teacher_username, created_at FROM student_profiles WHERE lrn = ? LIMIT 1');
         $lrnStmt->execute([$lrn]);
         $lrnRow = $lrnStmt->fetch(PDO::FETCH_ASSOC);
-        if ($lrnRow && $isOrphanStudentProfile($lrnRow)) {
-            try {
-                $pdo->prepare('DELETE FROM student_profiles WHERE id = ?')->execute([(int)$lrnRow['id']]);
-            } catch (Throwable $e) {}
-            $lrnRow = null;
-        }
         if ($lrnRow && !$allowUpdate) {
             // Idempotency guard: if this exact student was created within the last 15 seconds, return success
             $isSameName = strtolower(trim((string)$lrnRow['full_name'])) === strtolower(trim((string)$fullName));
@@ -821,41 +788,20 @@ try {
             jsonError('This LRN is already registered. Student already exists.', 409);
         }
 
-        $emailRow = null;
-        $reclaimedUnlinkedEmailId = 0;
         if ($email !== '') {
-            $emailStmt = $pdo->prepare('SELECT id, full_name, lrn, email, user_id, teacher_id, teacher_username, status, created_at FROM student_profiles WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1');
+            $emailStmt = $pdo->prepare('SELECT id, full_name, lrn FROM student_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1');
             $emailStmt->execute([$email]);
             $emailRow = $emailStmt->fetch(PDO::FETCH_ASSOC);
-            if ($emailRow && $isOrphanStudentProfile($emailRow)) {
-                try {
-                    $pdo->prepare('DELETE FROM student_profiles WHERE id = ?')->execute([(int)$emailRow['id']]);
-                } catch (Throwable $e) {}
-                $emailRow = null;
-            }
             if ($emailRow && (!$lrnRow || (int)$emailRow['id'] !== (int)$lrnRow['id'])) {
-                $isUnlinkedSameStudent = ((int)($emailRow['user_id'] ?? 0) <= 0)
-                    && (strtolower(trim((string)$emailRow['full_name'])) === strtolower(trim((string)$fullName)));
-                if ($isUnlinkedSameStudent) {
-                    $reclaimedUnlinkedEmailId = (int)$emailRow['id'];
-                } else {
-                    http_response_code(409);
-                    jsonError('This email is already registered to another student (' . $emailRow['full_name'] . ').', 409);
-                }
+                http_response_code(409);
+                jsonError('This email is already registered to another student.', 409);
             }
         }
 
-        $nameStmt = $pdo->prepare('SELECT id, full_name, lrn, email, user_id, teacher_id, teacher_username, status, created_at FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) LIMIT 1');
+        $nameStmt = $pdo->prepare('SELECT id, lrn FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) LIMIT 1');
         $nameStmt->execute([$fullName]);
         $nameRow = $nameStmt->fetch(PDO::FETCH_ASSOC);
-        if ($nameRow && $isOrphanStudentProfile($nameRow)) {
-            try {
-                $pdo->prepare('DELETE FROM student_profiles WHERE id = ?')->execute([(int)$nameRow['id']]);
-            } catch (Throwable $e) {}
-            $nameRow = null;
-        }
-        $isSameReclaimedNameRow = ($reclaimedUnlinkedEmailId > 0 && $nameRow && (int)$nameRow['id'] === $reclaimedUnlinkedEmailId);
-        if ($nameRow && (!$lrnRow || (int)$nameRow['id'] !== (int)$lrnRow['id']) && !$isSameReclaimedNameRow && !$allowUpdate) {
+        if ($nameRow && (!$lrnRow || (int)$nameRow['id'] !== (int)$lrnRow['id']) && !$allowUpdate) {
             http_response_code(409);
             jsonError('A student with this name already exists.', 409);
         }
@@ -887,7 +833,6 @@ try {
                     guardian = COALESCE(NULLIF(?, ""), guardian),
                     guardian_contact = COALESCE(NULLIF(?, ""), guardian_contact),
                     photo = CASE WHEN ? = "__CLEAR__" THEN NULL ELSE COALESCE(NULLIF(?, ""), photo) END,
-                    status = "active",
                     teacher_id = COALESCE(?, teacher_id),
                     teacher_username = COALESCE(?, teacher_username),
                     teacher_name = COALESCE(?, teacher_name)

@@ -260,31 +260,6 @@ try {
             jsonError('Partner company not found.', 404);
         }
 
-        $companyName = trim((string)($existing['company_name'] ?? ''));
-
-        // Clean up all MOA submissions (and uploaded files), MOA signatories, and partner_supervisors for this deleted partner
-        try {
-            $moaFilesStmt = $pdo->prepare('SELECT file_path FROM moa_submissions WHERE partner_id = ? OR (? != "" AND LOWER(TRIM(company_name)) = LOWER(TRIM(?)))');
-            $moaFilesStmt->execute([$id, $companyName, $companyName]);
-            foreach ($moaFilesStmt->fetchAll(PDO::FETCH_COLUMN) as $fp) {
-                $bn = basename((string)$fp);
-                if ($bn !== '') {
-                    $diskPath = __DIR__ . '/uploads/moas/' . $bn;
-                    if (is_file($diskPath)) {
-                        @unlink($diskPath);
-                    }
-                }
-            }
-            $pdo->prepare('DELETE FROM moa_submissions WHERE partner_id = ? OR (? != "" AND LOWER(TRIM(company_name)) = LOWER(TRIM(?)))')
-                ->execute([$id, $companyName, $companyName]);
-        } catch (Throwable $e) {}
-        try {
-            $pdo->prepare('DELETE FROM moa_signatories WHERE partner_id = ?')->execute([$id]);
-        } catch (Throwable $e) {}
-        try {
-            $pdo->prepare('DELETE FROM partner_supervisors WHERE partner_id = ?')->execute([$id]);
-        } catch (Throwable $e) {}
-
         try {
             $delete = $pdo->prepare('DELETE FROM partners WHERE id = ?');
             $delete->execute([$id]);

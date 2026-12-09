@@ -278,13 +278,16 @@ try {
         }
         $rows = array_values($uniqueRowsMap);
 
-        // Clean up only profiles whose linked portal account was deleted from users.
-        // Profiles with no account yet (e.g. Excel-imported roster students, user_id NULL/0) must be kept.
+        // Clean up any orphaned student profiles whose user account was deleted from users
         try {
             $pdo->exec("
                 DELETE sp FROM student_profiles sp
-                WHERE sp.user_id IS NOT NULL AND sp.user_id > 0
-                  AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = sp.user_id)
+                LEFT JOIN users u ON (u.id = sp.user_id OR (u.role = 'student' AND (
+                    (sp.email IS NOT NULL AND sp.email != '' AND LOWER(TRIM(sp.email)) = LOWER(TRIM(u.email)))
+                    OR LOWER(TRIM(sp.full_name)) = LOWER(TRIM(u.full_name))
+                    OR (sp.lrn IS NOT NULL AND sp.lrn != '' AND sp.lrn = u.username)
+                )))
+                WHERE u.id IS NULL OR u.role != 'student' OR u.status != 'active'
             ");
         } catch (Throwable $e) {}
 

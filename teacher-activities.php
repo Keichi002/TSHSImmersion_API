@@ -28,16 +28,9 @@ try {
             $where[] = "ta.status = 'active'";
         }
         if ($actorRole !== 'admin' && ($teacherId > 0 || $teacherUsername !== '')) {
-            if ($teacherId > 0) {
-                $where[] = "(ta.teacher_id = ? OR (ta.teacher_id = 0 AND ta.teacher_username IS NOT NULL AND LOWER(TRIM(ta.teacher_username)) = LOWER(TRIM(?))))";
-                $params[] = $teacherId;
-                $params[] = $teacherUsername;
-            } else {
-                $where[] = "(ta.teacher_username IS NOT NULL AND LOWER(TRIM(ta.teacher_username)) = LOWER(TRIM(?)))";
-                $params[] = $teacherUsername;
-            }
-        } elseif ($actorRole === 'admin') {
-            $where[] = "(ta.teacher_id = 0 OR EXISTS (SELECT 1 FROM users u WHERE u.id = ta.teacher_id))";
+            $where[] = "(ta.teacher_id = ? OR (ta.teacher_username IS NOT NULL AND LOWER(TRIM(ta.teacher_username)) = LOWER(TRIM(?))))";
+            $params[] = $teacherId;
+            $params[] = $teacherUsername;
         }
 
         $sql = "

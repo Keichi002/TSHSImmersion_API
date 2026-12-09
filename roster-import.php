@@ -6,8 +6,6 @@ require_once __DIR__ . '/lib/SimpleXlsxReader.php';
 require_once __DIR__ . '/lib/RosterImportParser.php';
 
 setCorsHeaders();
-header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
-header('Pragma: no-cache');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
@@ -127,30 +125,8 @@ try {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
     ');
 
-    $spCheckStmt = $pdo->prepare('SELECT id, teacher_id FROM student_profiles WHERE lrn = ? LIMIT 1');
-    $spUpdateStmt = $pdo->prepare('
-        UPDATE student_profiles
-        SET full_name = ?,
-            first_name = COALESCE(NULLIF(?, ""), first_name),
-            middle_name = COALESCE(NULLIF(?, ""), middle_name),
-            last_name = COALESCE(NULLIF(?, ""), last_name),
-            email = COALESCE(NULLIF(?, ""), NULLIF(email, "")),
-            dob = COALESCE(NULLIF(?, ""), dob),
-            age = COALESCE(?, age),
-            place_of_birth = COALESCE(NULLIF(?, ""), place_of_birth),
-            gender = COALESCE(NULLIF(?, ""), gender),
-            civil_status = COALESCE(NULLIF(?, ""), civil_status),
-            contact_number = COALESCE(NULLIF(?, ""), contact_number),
-            track = COALESCE(NULLIF(?, ""), track),
-            section = COALESCE(NULLIF(?, ""), section),
-            company_assignment = COALESCE(NULLIF(?, ""), company_assignment),
-            status = "active",
-            teacher_id = ?,
-            teacher_username = ?,
-            teacher_name = ?
-        WHERE id = ?
-    ');
-    $spInsertStmt = $pdo->prepare('
+    $spCheckStmt = $pdo->prepare('SELECT id, teacher_id FROM student_profiles WHERE lrn = ?');
+    $spUpsertStmt = $pdo->prepare('
         INSERT INTO student_profiles (
             full_name, first_name, middle_name, last_name, lrn, email, dob, age, place_of_birth, gender, civil_status, contact_number, track, section, school_year, company_assignment, status,
             teacher_id, teacher_username, teacher_name
@@ -158,27 +134,28 @@ try {
             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "2026-2027", ?, "active",
             ?, ?, ?
         )
+        ON DUPLICATE KEY UPDATE
+            full_name = VALUES(full_name),
+            first_name = COALESCE(NULLIF(VALUES(first_name), ""), first_name),
+            middle_name = COALESCE(NULLIF(VALUES(middle_name), ""), middle_name),
+            last_name = COALESCE(NULLIF(VALUES(last_name), ""), last_name),
+            email = COALESCE(NULLIF(VALUES(email), ""), NULLIF(email, "")),
+            dob = COALESCE(NULLIF(VALUES(dob), ""), dob),
+            age = COALESCE(VALUES(age), age),
+            place_of_birth = COALESCE(NULLIF(VALUES(place_of_birth), ""), place_of_birth),
+            gender = COALESCE(NULLIF(VALUES(gender), ""), gender),
+            civil_status = COALESCE(NULLIF(VALUES(civil_status), ""), civil_status),
+            contact_number = COALESCE(VALUES(contact_number), contact_number),
+            track = COALESCE(VALUES(track), track),
+            section = COALESCE(VALUES(section), section),
+            company_assignment = COALESCE(VALUES(company_assignment), company_assignment),
+            teacher_id = VALUES(teacher_id),
+            teacher_username = VALUES(teacher_username),
+            teacher_name = VALUES(teacher_name)
     ');
 
     $isPreview = !empty($_GET['preview']) || !empty($_POST['preview']);
-    $userExistsStmt = $pdo->prepare('SELECT 1 FROM users WHERE id = ? LIMIT 1');
-    $isOrphanStudentProfile = function (array $row) use ($userExistsStmt): bool {
-        if (strtolower(trim((string)($row['status'] ?? 'active'))) !== 'active') {
-            return true;
-        }
-        $uId = (int)($row['user_id'] ?? 0);
-        if ($uId > 0) {
-            $userExistsStmt->execute([$uId]);
-            return !$userExistsStmt->fetchColumn();
-        }
-        $tId = (int)($row['teacher_id'] ?? 0);
-        if ($tId > 0) {
-            $userExistsStmt->execute([$tId]);
-            return !$userExistsStmt->fetchColumn();
-        }
-        return false;
-    };
-    $emailConflictStmt = $pdo->prepare('SELECT id, lrn, full_name, user_id, teacher_id, status FROM student_profiles WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND lrn != ? LIMIT 1');
+    $emailConflictStmt = $pdo->prepare('SELECT lrn, full_name FROM student_profiles WHERE email = ? AND lrn != ? LIMIT 1');
 
     $previewRows = [];
     $importedRows = [];
@@ -254,14 +231,6 @@ try {
         if ($email !== '') {
             $emailConflictStmt->execute([$email, $lrn]);
             $conflictRow = $emailConflictStmt->fetch(PDO::FETCH_ASSOC);
-            if ($conflictRow && $isOrphanStudentProfile($conflictRow)) {
-                if (!$isPreview) {
-                    try {
-                        $pdo->prepare('DELETE FROM student_profiles WHERE id = ?')->execute([(int)$conflictRow['id']]);
-                    } catch (Throwable $e) {}
-                }
-                $conflictRow = null;
-            }
             if ($conflictRow) {
                 $reason = 'Email already registered to another student (' . $conflictRow['full_name'] . ')';
                 $skippedRows[] = [
@@ -334,8 +303,38 @@ try {
             continue;
         }
 
+        $spUpsertStmt->execute([
+            $fullName,
+            $firstName !== '' ? $firstName : null,
+            $middleName !== '' ? $middleName : null,
+            $lastName !== '' ? $lastName : null,
+            $lrn,
+            $email !== '' ? $email : null,
+            $birthDate !== '' ? $birthDate : null,
+            $age,
+            $placeOfBirth !== '' ? $placeOfBirth : null,
+            $gender !== '' ? $gender : null,
+            $civilStatus !== '' ? $civilStatus : null,
+            $contactNumber !== '' ? $contactNumber : null,
+            $track,
+            $section,
+            $company,
+            $teacherId,
+            $teacherUsername,
+            $teacherName
+        ]);
+
         if ($spExisting) {
-            $spUpdateStmt->execute([
+            $updatedCount++;
+        } else {
+            $addedCount++;
+        }
+
+        $checkStmt->execute([$teacherId, $lrn]);
+        $existing = $checkStmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($existing) {
+            $updateStmt->execute([
                 $fullName,
                 $firstName !== '' ? $firstName : null,
                 $middleName !== '' ? $middleName : null,
@@ -349,20 +348,12 @@ try {
                 $contactNumber !== '' ? $contactNumber : null,
                 $track,
                 $section,
-                $company,
+                (int)$existing['id']
+            ]);
+        } else {
+            $insertStmt->execute([
                 $teacherId,
                 $teacherUsername,
-                $teacherName,
-                (int)$spExisting['id']
-            ]);
-            $updatedCount++;
-        } else {
-            purgeOrphanedDataForNewUser($pdo, 'student', [
-                'email'    => $email,
-                'fullName' => $fullName,
-                'lrn'      => $lrn,
-            ]);
-            $spInsertStmt->execute([
                 $fullName,
                 $firstName !== '' ? $firstName : null,
                 $middleName !== '' ? $middleName : null,
@@ -376,57 +367,9 @@ try {
                 $civilStatus !== '' ? $civilStatus : null,
                 $contactNumber !== '' ? $contactNumber : null,
                 $track,
-                $section,
-                $company,
-                $teacherId,
-                $teacherUsername,
-                $teacherName
+                $section
             ]);
-            $addedCount++;
         }
-
-        try {
-            $checkStmt->execute([$teacherId, $lrn]);
-            $existing = $checkStmt->fetch(PDO::FETCH_ASSOC);
-
-            if ($existing) {
-                $updateStmt->execute([
-                    $fullName,
-                    $firstName !== '' ? $firstName : null,
-                    $middleName !== '' ? $middleName : null,
-                    $lastName !== '' ? $lastName : null,
-                    $email !== '' ? $email : null,
-                    $birthDate !== '' ? $birthDate : null,
-                    $age,
-                    $placeOfBirth !== '' ? $placeOfBirth : null,
-                    $gender !== '' ? $gender : null,
-                    $civilStatus !== '' ? $civilStatus : null,
-                    $contactNumber !== '' ? $contactNumber : null,
-                    $track,
-                    $section,
-                    (int)$existing['id']
-                ]);
-            } else {
-                $insertStmt->execute([
-                    $teacherId,
-                    $teacherUsername,
-                    $fullName,
-                    $firstName !== '' ? $firstName : null,
-                    $middleName !== '' ? $middleName : null,
-                    $lastName !== '' ? $lastName : null,
-                    $lrn,
-                    $email !== '' ? $email : null,
-                    $birthDate !== '' ? $birthDate : null,
-                    $age,
-                    $placeOfBirth !== '' ? $placeOfBirth : null,
-                    $gender !== '' ? $gender : null,
-                    $civilStatus !== '' ? $civilStatus : null,
-                    $contactNumber !== '' ? $contactNumber : null,
-                    $track,
-                    $section
-                ]);
-            }
-        } catch (Throwable $sriErr) {}
 
         $importedRows[] = [
             'name' => $fullName,
@@ -496,8 +439,6 @@ try {
 
     jsonSuccess([
         'sheetName' => $selectedSheetName,
-        'teacherId' => $teacherId,
-        'teacherUsername' => $teacherUsername,
         'totalProcessed' => $totalProcessed,
         'added' => $addedCount,
         'updated' => $updatedCount,

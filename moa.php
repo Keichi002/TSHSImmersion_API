@@ -642,61 +642,27 @@ function resolveMoaDocumentTarget(PDO $pdo, array $userRow, int $subId, int $par
         if ($isSupervisor) {
             $supComp = trim((string) ($userRow['company_assignment'] ?? ''));
             if ($supComp !== '') {
-                $stmt = $pdo->prepare('
-                    SELECT ms.*
-                    FROM moa_submissions ms
-                    INNER JOIN partners p ON p.id = ms.partner_id AND p.is_active = 1
-                    WHERE LOWER(TRIM(ms.company_name)) = LOWER(TRIM(?))
-                      AND (ms.sender_id IS NULL OR EXISTS (SELECT 1 FROM users u WHERE u.id = ms.sender_id))
-                    ORDER BY ms.created_at DESC, ms.id DESC
-                ');
+                $stmt = $pdo->prepare('SELECT * FROM moa_submissions WHERE LOWER(TRIM(company_name)) = LOWER(TRIM(?)) ORDER BY created_at DESC, id DESC');
                 $stmt->execute([$supComp]);
                 $submissions = array_map('mapMoaSubmissionRow', $stmt->fetchAll(PDO::FETCH_ASSOC));
             }
         } elseif ($isScopedMonitorRole) {
-            $curUid = (int) $userRow['id'];
-            $sentStmt = $pdo->prepare('
-                SELECT DISTINCT ms.partner_id
-                FROM moa_submissions ms
-                INNER JOIN partners p ON p.id = ms.partner_id AND p.is_active = 1
-                WHERE ms.sender_id = ?
-                   OR (ms.sender_id IS NULL AND LOWER(TRIM(ms.sender_username)) = LOWER(TRIM(?)))
-            ');
-            $sentStmt->execute([$curUid, $userRow['username']]);
+            $sentStmt = $pdo->prepare('SELECT DISTINCT partner_id FROM moa_submissions WHERE sender_id = ? OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?))');
+            $sentStmt->execute([(int) $userRow['id'], $userRow['username']]);
             $sentPartnerIds = array_values(array_unique(array_map('intval', $sentStmt->fetchAll(PDO::FETCH_COLUMN) ?: [])));
 
             $assignedIds = array_map(fn($p) => (int) $p['id'], $assignedCompanies);
             if (!empty($assignedIds)) {
                 $ph = implode(',', array_fill(0, count($assignedIds), '?'));
-                $stmt = $pdo->prepare("
-                    SELECT ms.*
-                    FROM moa_submissions ms
-                    INNER JOIN partners p ON p.id = ms.partner_id AND p.is_active = 1
-                    WHERE ms.sender_id = ?
-                       OR (ms.sender_id IS NULL AND LOWER(TRIM(ms.sender_username)) = LOWER(TRIM(?)))
-                       OR (ms.partner_id IN ({$ph}) AND EXISTS (SELECT 1 FROM users u WHERE u.id = ms.sender_id))
-                    ORDER BY ms.created_at DESC, ms.id DESC
-                ");
-                $stmt->execute(array_merge([$curUid, $userRow['username']], $assignedIds));
+                $stmt = $pdo->prepare("SELECT * FROM moa_submissions WHERE sender_id = ? OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?)) OR partner_id IN ({$ph}) ORDER BY created_at DESC, id DESC");
+                $stmt->execute(array_merge([(int) $userRow['id'], $userRow['username']], $assignedIds));
             } else {
-                $stmt = $pdo->prepare('
-                    SELECT ms.*
-                    FROM moa_submissions ms
-                    INNER JOIN partners p ON p.id = ms.partner_id AND p.is_active = 1
-                    WHERE ms.sender_id = ?
-                       OR (ms.sender_id IS NULL AND LOWER(TRIM(ms.sender_username)) = LOWER(TRIM(?)))
-                    ORDER BY ms.created_at DESC, ms.id DESC
-                ');
-                $stmt->execute([$curUid, $userRow['username']]);
+                $stmt = $pdo->prepare('SELECT * FROM moa_submissions WHERE sender_id = ? OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?)) ORDER BY created_at DESC, id DESC');
+                $stmt->execute([(int) $userRow['id'], $userRow['username']]);
             }
             $submissions = array_map('mapMoaSubmissionRow', $stmt->fetchAll(PDO::FETCH_ASSOC));
         } else {
-            $stmt = $pdo->query('
-                SELECT ms.*
-                FROM moa_submissions ms
-                INNER JOIN partners p ON p.id = ms.partner_id AND p.is_active = 1
-                ORDER BY ms.created_at DESC, ms.id DESC
-            ');
+            $stmt = $pdo->query('SELECT * FROM moa_submissions ORDER BY created_at DESC, id DESC');
             $submissions = array_map('mapMoaSubmissionRow', $stmt->fetchAll(PDO::FETCH_ASSOC));
         }
 
@@ -815,13 +781,7 @@ function resolveMoaDocumentTarget(PDO $pdo, array $userRow, int $subId, int $par
             }
 
             // Enforce 1 MOA per monitored company per user
-            $cntStmt = $pdo->prepare('
-                SELECT COUNT(*)
-                FROM moa_submissions ms
-                INNER JOIN partners p ON p.id = ms.partner_id AND p.is_active = 1
-                WHERE (ms.sender_id = ? OR (ms.sender_id IS NULL AND LOWER(TRIM(ms.sender_username)) = LOWER(TRIM(?))))
-                  AND ms.partner_id = ?
-            ');
+            $cntStmt = $pdo->prepare('SELECT COUNT(*) FROM moa_submissions WHERE (sender_id = ? OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?))) AND partner_id = ?');
             $cntStmt->execute([(int) $userRow['id'], $userRow['username'], $resolvedPartnerId]);
             $existingForCompany = (int) $cntStmt->fetchColumn();
             if ($existingForCompany >= 1) {

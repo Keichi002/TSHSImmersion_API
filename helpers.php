@@ -1519,58 +1519,34 @@ function deleteNonStudentAccountCascade(PDO $pdo, array $userRow): void
         }
     };
 
-    $deleteTeacherActivitiesByIds = function (array $ids) use ($pdo, $execSafe): void {
-        $ids = array_values(array_unique(array_filter(array_map('intval', $ids), fn($v) => $v > 0)));
-        if (empty($ids)) return;
-        $ph = implode(',', array_fill(0, count($ids), '?'));
-        try {
-            $subSt = $pdo->prepare("SELECT id FROM activity_submissions WHERE activity_id IN ({$ph})");
-            $subSt->execute($ids);
-            $subIds = array_map('intval', $subSt->fetchAll(PDO::FETCH_COLUMN));
-            if (!empty($subIds)) {
-                $sph = implode(',', array_fill(0, count($subIds), '?'));
-                $execSafe("DELETE FROM activity_attachments WHERE submission_id IN ({$sph})", $subIds);
-            }
-        } catch (Throwable $e) {}
-        $execSafe("DELETE FROM activity_submissions WHERE activity_id IN ({$ph})", $ids);
-        $execSafe("DELETE FROM teacher_activities WHERE id IN ({$ph})", $ids);
-    };
-
-    $deleteMoaSubmissionsByWhere = function (string $whereSql, array $params) use ($pdo, $execSafe): void {
-        try {
-            $st = $pdo->prepare("SELECT file_path FROM moa_submissions WHERE {$whereSql}");
-            $st->execute($params);
-            foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $fp) {
-                $bn = basename((string)$fp);
-                if ($bn !== '') {
-                    $disk = __DIR__ . '/uploads/moas/' . $bn;
-                    if (is_file($disk)) {
-                        @unlink($disk);
-                    }
-                }
-            }
-        } catch (Throwable $e) {}
-        $execSafe("DELETE FROM moa_submissions WHERE {$whereSql}", $params);
-    };
-
-    // By numeric user ID (separate single-column queries so missing columns never abort sibling cleanups)
+    // Supervisor verification & profile tables
     if ($uId > 0) {
-        $execSafe('DELETE FROM supervisor_verifications WHERE supervisor_user_id = ?', [$uId]);
-        $execSafe('DELETE FROM supervisor_profiles WHERE user_id = ?', [$uId]);
-        $execSafe('DELETE FROM supervisor_verification_audit_logs WHERE actor_user_id = ?', [$uId]);
-        $execSafe('DELETE FROM partner_supervisors WHERE supervisor_user_id = ?', [$uId]);
+        $execSafe('DELETE FROM supervisor_verifications WHERE user_id = ? OR supervisor_id = ?', [$uId, $uId]);
+        $execSafe('DELETE FROM supervisor_profiles WHERE user_id = ? OR supervisor_id = ?', [$uId, $uId]);
+        $execSafe('DELETE FROM supervisor_verification_audit_logs WHERE user_id = ? OR supervisor_id = ?', [$uId, $uId]);
+        $execSafe('DELETE FROM partner_supervisors WHERE user_id = ?', [$uId]);
+        $execSafe('DELETE FROM moa_signatories WHERE user_id = ?', [$uId]);
+        $execSafe('DELETE FROM moa_submissions WHERE supervisor_id = ? OR teacher_id = ? OR sender_id = ?', [$uId, $uId, $uId]);
         $execSafe('DELETE FROM student_roster_imports WHERE teacher_id = ?', [$uId]);
         $execSafe('DELETE FROM announcement_recipients WHERE user_id = ?', [$uId]);
         $execSafe('DELETE FROM notifications WHERE user_id = ?', [$uId]);
-        $deleteMoaSubmissionsByWhere('sender_id = ?', [$uId]);
-        $deleteMoaSubmissionsByWhere('received_by_id = ?', [$uId]);
-
         try {
-            $actSt = $pdo->prepare('SELECT id FROM teacher_activities WHERE teacher_id = ?');
-            $actSt->execute([$uId]);
-            $deleteTeacherActivitiesByIds($actSt->fetchAll(PDO::FETCH_COLUMN));
+            $actIds = $pdo->prepare('SELECT id FROM teacher_activities WHERE teacher_id = ?');
+            $actIds->execute([$uId]);
+            $ids = array_map('intval', $actIds->fetchAll(PDO::FETCH_COLUMN));
+            if (!empty($ids)) {
+                $ph = implode(',', array_fill(0, count($ids), '?'));
+                $subSt = $pdo->prepare("SELECT id FROM activity_submissions WHERE activity_id IN ({$ph})");
+                $subSt->execute($ids);
+                $subIds = array_map('intval', $subSt->fetchAll(PDO::FETCH_COLUMN));
+                if (!empty($subIds)) {
+                    $sph = implode(',', array_fill(0, count($subIds), '?'));
+                    $execSafe("DELETE FROM activity_attachments WHERE submission_id IN ({$sph})", $subIds);
+                }
+                $execSafe("DELETE FROM activity_submissions WHERE activity_id IN ({$ph})", $ids);
+                $execSafe("DELETE FROM teacher_activities WHERE id IN ({$ph})", $ids);
+            }
         } catch (Throwable $e) {}
-
         try {
             $annSt = $pdo->prepare('SELECT id FROM announcements WHERE author_id = ?');
             $annSt->execute([$uId]);
@@ -1583,34 +1559,31 @@ function deleteNonStudentAccountCascade(PDO $pdo, array $userRow): void
         } catch (Throwable $e) {}
     }
 
-    // By username
     if ($uUsername !== '') {
+        $execSafe('DELETE FROM supervisor_verifications WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uUsername]);
         $execSafe('DELETE FROM supervisor_profiles WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uUsername]);
-        $execSafe('DELETE FROM supervisor_verification_audit_logs WHERE LOWER(TRIM(actor_username)) = LOWER(TRIM(?))', [$uUsername]);
+        $execSafe('DELETE FROM supervisor_verification_audit_logs WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uUsername]);
+        $execSafe('DELETE FROM partner_supervisors WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uUsername]);
+        $execSafe('DELETE FROM moa_signatories WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uUsername]);
+        $execSafe('DELETE FROM moa_submissions WHERE LOWER(TRIM(supervisor_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?))', [$uUsername, $uUsername, $uUsername]);
         $execSafe('DELETE FROM student_roster_imports WHERE LOWER(TRIM(teacher_username)) = LOWER(TRIM(?))', [$uUsername]);
         $execSafe('DELETE FROM announcement_recipients WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uUsername]);
         $execSafe('DELETE FROM announcements WHERE LOWER(TRIM(created_by)) = LOWER(TRIM(?))', [$uUsername]);
+        $execSafe('DELETE FROM teacher_activities WHERE LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(created_by)) = LOWER(TRIM(?))', [$uUsername, $uUsername]);
         $execSafe('DELETE FROM notifications WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uUsername]);
         $execSafe('DELETE FROM login_attempts WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uUsername]);
-        $deleteMoaSubmissionsByWhere('LOWER(TRIM(sender_username)) = LOWER(TRIM(?))', [$uUsername]);
-        $deleteMoaSubmissionsByWhere('LOWER(TRIM(received_by_username)) = LOWER(TRIM(?))', [$uUsername]);
-
-        try {
-            $actSt = $pdo->prepare('SELECT id FROM teacher_activities WHERE LOWER(TRIM(teacher_username)) = LOWER(TRIM(?))');
-            $actSt->execute([$uUsername]);
-            $deleteTeacherActivitiesByIds($actSt->fetchAll(PDO::FETCH_COLUMN));
-        } catch (Throwable $e) {}
     }
 
-    // By email
     if ($uEmail !== '') {
+        $execSafe('DELETE FROM supervisor_verifications WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))', [$uEmail]);
         $execSafe('DELETE FROM supervisor_profiles WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))', [$uEmail]);
+        $execSafe('DELETE FROM partner_supervisors WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))', [$uEmail]);
         $execSafe('DELETE FROM login_attempts WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))', [$uEmail]);
     }
 
-    // By full name (only safe exact matches where no other user owns the record)
     if ($uFullName !== '') {
-        $execSafe('DELETE FROM moa_submissions WHERE sender_id IS NULL AND LOWER(TRIM(sender_name)) = LOWER(TRIM(?))', [$uFullName]);
+        $execSafe('DELETE FROM supervisor_verifications WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?))', [$uFullName]);
+        $execSafe('DELETE FROM supervisor_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?))', [$uFullName]);
     }
 }
 
@@ -1713,35 +1686,23 @@ function purgeOrphanedDataForNewUser(PDO $pdo, string $role, array $ident): void
     } catch (Throwable $e) {}
 
     if ($username !== '') {
+        $execSafe("DELETE FROM supervisor_verifications WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$username]);
         $execSafe("DELETE FROM supervisor_profiles WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$username]);
-        $execSafe("DELETE FROM supervisor_verification_audit_logs WHERE LOWER(TRIM(actor_username)) = LOWER(TRIM(?))", [$username]);
-        $execSafe("DELETE FROM moa_submissions WHERE LOWER(TRIM(sender_username)) = LOWER(TRIM(?))", [$username]);
-        $execSafe("DELETE FROM moa_submissions WHERE LOWER(TRIM(received_by_username)) = LOWER(TRIM(?))", [$username]);
+        $execSafe("DELETE FROM supervisor_verification_audit_logs WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$username]);
+        $execSafe("DELETE FROM partner_supervisors WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$username]);
+        $execSafe("DELETE FROM moa_signatories WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$username]);
+        $execSafe("DELETE FROM moa_submissions WHERE LOWER(TRIM(supervisor_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(sender_username)) = LOWER(TRIM(?))", [$username, $username, $username]);
         $execSafe("DELETE FROM student_roster_imports WHERE LOWER(TRIM(teacher_username)) = LOWER(TRIM(?))", [$username]);
-        try {
-            $actSt = $pdo->prepare("SELECT id FROM teacher_activities WHERE LOWER(TRIM(teacher_username)) = LOWER(TRIM(?))");
-            $actSt->execute([$username]);
-            $actIds = array_map('intval', $actSt->fetchAll(PDO::FETCH_COLUMN));
-            if (!empty($actIds)) {
-                $ph = implode(',', array_fill(0, count($actIds), '?'));
-                $subSt = $pdo->prepare("SELECT id FROM activity_submissions WHERE activity_id IN ({$ph})");
-                $subSt->execute($actIds);
-                $subIds = array_map('intval', $subSt->fetchAll(PDO::FETCH_COLUMN));
-                if (!empty($subIds)) {
-                    $sph = implode(',', array_fill(0, count($subIds), '?'));
-                    $execSafe("DELETE FROM activity_attachments WHERE submission_id IN ({$sph})", $subIds);
-                }
-                $execSafe("DELETE FROM activity_submissions WHERE activity_id IN ({$ph})", $actIds);
-                $execSafe("DELETE FROM teacher_activities WHERE id IN ({$ph})", $actIds);
-            }
-        } catch (Throwable $e) {}
+        $execSafe("DELETE FROM teacher_activities WHERE LOWER(TRIM(teacher_username)) = LOWER(TRIM(?)) OR LOWER(TRIM(created_by)) = LOWER(TRIM(?))", [$username, $username]);
         $execSafe("DELETE FROM announcements WHERE LOWER(TRIM(created_by)) = LOWER(TRIM(?))", [$username]);
         $execSafe("DELETE FROM notifications WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$username]);
         $execSafe("DELETE FROM announcement_recipients WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$username]);
         $execSafe("DELETE FROM login_attempts WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$username]);
     }
     if ($email !== '') {
+        $execSafe("DELETE FROM supervisor_verifications WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))", [$email]);
         $execSafe("DELETE FROM supervisor_profiles WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))", [$email]);
+        $execSafe("DELETE FROM partner_supervisors WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))", [$email]);
         $execSafe("DELETE FROM login_attempts WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))", [$email]);
     }
 }
