@@ -479,9 +479,16 @@ try {
                 $targetTeacherCtx['id'] = (int)($sessionUser['id'] ?? 0);
                 $targetTeacherCtx['username'] = trim((string)($sessionUser['username'] ?? ''));
             }
+            $effectiveTeacherId = $targetTeacherCtx['id'] > 0 ? (int)$targetTeacherCtx['id'] : $teacherId;
+            $effectiveTeacherUser = $targetTeacherCtx['username'] !== '' ? $targetTeacherCtx['username'] : $teacherUser;
+            $effectiveTeacherName = $targetTeacherCtx['fullName'] !== '' ? $targetTeacherCtx['fullName'] : $teacherName;
             $teacherSection = $targetTeacherCtx['section'];
             $teacherTrack = $targetTeacherCtx['track'];
-            $isStrictMonitorRole = $targetTeacherCtx['isMonitor'] || in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true);
+            // Only fall back to $sessionRole when the target teacher could not be resolved from DB;
+            // prevents another browser tab's monitor PHPSESSID from overriding an adviser's roster view.
+            $isStrictMonitorRole = ($targetTeacherCtx['id'] > 0)
+                ? (bool)$targetTeacherCtx['isMonitor']
+                : ($targetTeacherCtx['isMonitor'] || in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true));
             $requestedScope = strtolower(trim((string)($_GET['scope'] ?? ($_GET['view'] ?? ''))));
 
             if ($isStrictMonitorRole) {
@@ -492,7 +499,7 @@ try {
                     GROUP BY sp.id
                     ORDER BY sp.full_name ASC
                 ");
-                $execParams = array_merge($monScopeParams, [$teacherName, $teacherName]);
+                $execParams = array_merge($monScopeParams, [$effectiveTeacherName, $effectiveTeacherName]);
                 $stmt->execute($execParams);
                 $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
                 jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
@@ -512,7 +519,7 @@ try {
             $stmt = $pdo->prepare($enrichedSelect . "
                 WHERE (
                     (sp.teacher_id = ? AND sp.teacher_id > 0) 
-                    OR (sp.teacher_username = ? AND sp.teacher_username != '')
+                    OR (sp.teacher_username IS NOT NULL AND TRIM(sp.teacher_username) != '' AND LOWER(TRIM(sp.teacher_username)) = LOWER(TRIM(?)))
                     OR (? != '' AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
                     OR ({$monFallbackSql})
                     OR {$sectionMatchSql}
@@ -524,16 +531,16 @@ try {
             ");
             $execParams = array_merge(
                 [
-                    $teacherId,
-                    $teacherUser,
-                    $teacherName,
-                    "%{$teacherName}%",
-                    $teacherName,
+                    $effectiveTeacherId,
+                    $effectiveTeacherUser,
+                    $effectiveTeacherName,
+                    "%{$effectiveTeacherName}%",
+                    $effectiveTeacherName,
                 ],
                 $monFallbackParams,
                 [
-                    $teacherId,
-                    $teacherUser,
+                    $effectiveTeacherId,
+                    $effectiveTeacherUser,
                     $teacherSection,
                     $teacherSection,
                     $teacherTrack,
@@ -541,7 +548,7 @@ try {
                     $teacherTrack,
                 ],
                 $monitoringScopeExtraParams,
-                [$teacherName, $teacherName]
+                [$effectiveTeacherName, $effectiveTeacherName]
             );
             $stmt->execute($execParams);
             $rows = hydrateStudentEffectiveMonitors($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
