@@ -473,6 +473,10 @@ try {
                 jsonError('Not authorized to view this roster.', 403);
             }
 
+            // Re-emit Cache-Control after getCurrentUserSession() because session_start() overwrites it.
+            header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+            header('Pragma: no-cache');
+
             $targetTeacherCtx = resolveTeacherMonitorContext($pdo, $teacherId, $teacherUser, $sessionUser);
             if ($targetTeacherCtx['id'] <= 0 && $teacherId <= 0 && $teacherUser === '' && $teacherName === '') {
                 $targetTeacherCtx['id'] = (int)($sessionUser['id'] ?? 0);
@@ -480,7 +484,8 @@ try {
             }
             $teacherSection = $targetTeacherCtx['section'];
             $teacherTrack = $targetTeacherCtx['track'];
-            $isStrictMonitorRole = ($targetTeacherCtx['id'] > 0)
+            $hasExplicitTargetTeacher = ($targetTeacherCtx['id'] > 0 || $teacherId > 0 || $teacherUser !== '');
+            $isStrictMonitorRole = $hasExplicitTargetTeacher
                 ? (bool)$targetTeacherCtx['isMonitor']
                 : ($targetTeacherCtx['isMonitor'] || in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true));
             $requestedScope = strtolower(trim((string)($_GET['scope'] ?? ($_GET['view'] ?? ''))));

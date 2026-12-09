@@ -3211,12 +3211,43 @@ function resolveTeacherMonitorContext(PDO $pdo, int $teacherId = 0, string $teac
         $userRow = null;
     }
 
-    $id = (int) ($userRow['id'] ?? ($teacherId > 0 ? $teacherId : ($fallbackUser['id'] ?? 0)));
-    $username = trim((string) ($userRow['username'] ?? ($cleanUser !== '' ? $cleanUser : ($fallbackUser['username'] ?? ''))));
-    $fullName = trim((string) ($userRow['full_name'] ?? ($fallbackUser['fullName'] ?? ($fallbackUser['full_name'] ?? ''))));
-    $role = strtolower(trim((string) ($userRow['role'] ?? ($fallbackUser['role'] ?? ''))));
-    $subRole = strtolower(trim((string) ($userRow['sub_role'] ?? ($fallbackUser['subRole'] ?? ($fallbackUser['sub_role'] ?? '')))));
-    $rawCompany = (string) ($userRow['company_assignment'] ?? ($fallbackUser['companyAssignment'] ?? ($fallbackUser['company_assignment'] ?? '')));
+    $hasDbRow = is_array($userRow);
+    // Prevent multi-tab PHP session pollution: never fall back from a NULL DB column
+    // (such as sub_role or company_assignment) onto an unrelated $fallbackUser session.
+    $safeFallback = [];
+    if (!$hasDbRow && !empty($fallbackUser)) {
+        $fbId = (int) ($fallbackUser['id'] ?? ($fallbackUser['userId'] ?? 0));
+        $fbUser = strtolower(trim((string) ($fallbackUser['username'] ?? '')));
+        $fbEmail = strtolower(trim((string) ($fallbackUser['email'] ?? '')));
+        $cleanUserLower = strtolower($cleanUser);
+        $hasExplicitTarget = ($teacherId > 0 || $cleanUser !== '');
+        $matchesTarget = ($teacherId > 0 && $fbId > 0 && $fbId === $teacherId)
+            || ($cleanUserLower !== '' && (($fbUser !== '' && $fbUser === $cleanUserLower) || ($fbEmail !== '' && $fbEmail === $cleanUserLower)));
+        if (!$hasExplicitTarget || $matchesTarget) {
+            $safeFallback = $fallbackUser;
+        }
+    }
+
+    if ($hasDbRow) {
+        $id = (int) ($userRow['id'] ?? ($teacherId > 0 ? $teacherId : 0));
+        $username = trim((string) ($userRow['username'] ?? $cleanUser));
+        $fullName = trim((string) ($userRow['full_name'] ?? ''));
+        $role = strtolower(trim((string) ($userRow['role'] ?? '')));
+        $subRole = strtolower(trim((string) ($userRow['sub_role'] ?? '')));
+        $rawCompany = (string) ($userRow['company_assignment'] ?? '');
+        $section = trim((string) ($userRow['section_assignment'] ?? ''));
+        $track = trim((string) ($userRow['track'] ?? ''));
+    } else {
+        $id = (int) ($teacherId > 0 ? $teacherId : ($safeFallback['id'] ?? ($safeFallback['userId'] ?? 0)));
+        $username = trim((string) ($cleanUser !== '' ? $cleanUser : ($safeFallback['username'] ?? '')));
+        $fullName = trim((string) ($safeFallback['fullName'] ?? ($safeFallback['full_name'] ?? '')));
+        $role = strtolower(trim((string) ($safeFallback['role'] ?? '')));
+        $subRole = strtolower(trim((string) ($safeFallback['subRole'] ?? ($safeFallback['sub_role'] ?? ''))));
+        $rawCompany = (string) ($safeFallback['companyAssignment'] ?? ($safeFallback['company_assignment'] ?? ''));
+        $section = trim((string) ($safeFallback['sectionAssignment'] ?? ($safeFallback['section_assignment'] ?? '')));
+        $track = trim((string) ($safeFallback['track'] ?? ''));
+    }
+
     $companies = parseCompanyAssignmentList($rawCompany);
     $companyKeys = [];
     foreach ($companies as $c) {
@@ -3236,8 +3267,8 @@ function resolveTeacherMonitorContext(PDO $pdo, int $teacherId = 0, string $teac
         'role'        => $role,
         'subRole'     => $subRole,
         'isMonitor'   => $isMonitor,
-        'section'     => trim((string) ($userRow['section_assignment'] ?? ($fallbackUser['sectionAssignment'] ?? ($fallbackUser['section_assignment'] ?? '')))),
-        'track'       => trim((string) ($userRow['track'] ?? ($fallbackUser['track'] ?? ''))),
+        'section'     => $section,
+        'track'       => $track,
         'companies'   => $companies,
         'companyKeys' => array_values(array_unique($companyKeys)),
     ];

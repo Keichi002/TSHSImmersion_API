@@ -1220,7 +1220,8 @@ try {
                 jsonError("Section '{$sectionAssignment}'{$trackLabel} is already occupied by teacher {$existingTeacher['full_name']} (@{$existingTeacher['username']}). Only one teacher is allowed per strand section.");
             }
         }
-        $subRole = ($role === 'monitor' || !empty($input['subRole']) || !empty($input['sub_role'])) ? 'monitor' : null;
+        $reqSubRole = strtolower(trim((string)($input['subRole'] ?? ($input['sub_role'] ?? ''))));
+        $subRole = ($role === 'monitor' || in_array($reqSubRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true)) ? 'monitor' : null;
         $newPwHash = password_hash($password, PASSWORD_DEFAULT);
         $pwColListSql = implode(', ', $pwCols);
         $pwPlaceholdersSql = implode(', ', array_fill(0, count($pwCols), '?'));
@@ -1892,8 +1893,9 @@ try {
             }
         }
 
-        $subRole = ($role === 'monitor' || !empty($input['subRole']) || !empty($input['sub_role'])) 
-            ? 'monitor' 
+        $reqSubRole = strtolower(trim((string)($input['subRole'] ?? ($input['sub_role'] ?? ''))));
+        $subRole = ($role === 'monitor' || in_array($reqSubRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true))
+            ? 'monitor'
             : ($role === 'teacher' ? ($existing['sub_role'] ?? null) : null);
 
         if ($password !== '') {
