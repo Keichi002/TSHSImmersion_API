@@ -495,19 +495,31 @@ try {
             $prefillPhone = '';
         }
 
+        // Prefer authoritative `users` account name (always updated on Profile save), then `student_profiles`
+        $userHasSplitName = ($cleanField($spMeta['user_first_name'] ?? '') !== '' && $cleanField($spMeta['user_last_name'] ?? '') !== '')
+            || ($cleanField($userMeta['first_name'] ?? '') !== '' && $cleanField($userMeta['last_name'] ?? '') !== '');
+        $authoritativeFullName = $cleanField($spMeta['user_full_name'] ?? '')
+            ?: ($cleanField($userMeta['full_name'] ?? '')
+            ?: ($cleanField($spMeta['full_name'] ?? '')
+            ?: ($cleanField($rosterMeta['full_name'] ?? '') ?: ($effectiveFullName ?: $hintName))));
+
         $regSource = [
-            'first_name'  => $cleanField($spMeta['first_name'] ?? '') ?: ($cleanField($spMeta['user_first_name'] ?? '') ?: ($cleanField($userMeta['first_name'] ?? '') ?: $cleanField($rosterMeta['first_name'] ?? ''))),
-            'middle_name' => $cleanField($spMeta['middle_name'] ?? '') ?: ($cleanField($spMeta['user_middle_name'] ?? '') ?: ($cleanField($userMeta['middle_name'] ?? '') ?: $cleanField($rosterMeta['middle_name'] ?? ''))),
-            'last_name'   => $cleanField($spMeta['last_name'] ?? '') ?: ($cleanField($spMeta['user_last_name'] ?? '') ?: ($cleanField($userMeta['last_name'] ?? '') ?: $cleanField($rosterMeta['last_name'] ?? ''))),
-            'suffix'      => $cleanField($spMeta['suffix'] ?? '') ?: ($cleanField($spMeta['user_suffix'] ?? '') ?: ($cleanField($userMeta['suffix'] ?? '') ?: $cleanField($rosterMeta['suffix'] ?? ''))),
-            'full_name'   => $prefillName,
+            'first_name'  => $cleanField($spMeta['user_first_name'] ?? '') ?: ($cleanField($userMeta['first_name'] ?? '') ?: ($cleanField($spMeta['first_name'] ?? '') ?: $cleanField($rosterMeta['first_name'] ?? ''))),
+            'middle_name' => $userHasSplitName
+                ? ($cleanField($spMeta['user_middle_name'] ?? '') ?: $cleanField($userMeta['middle_name'] ?? ''))
+                : ($cleanField($spMeta['middle_name'] ?? '') ?: $cleanField($rosterMeta['middle_name'] ?? '')),
+            'last_name'   => $cleanField($spMeta['user_last_name'] ?? '') ?: ($cleanField($userMeta['last_name'] ?? '') ?: ($cleanField($spMeta['last_name'] ?? '') ?: $cleanField($rosterMeta['last_name'] ?? ''))),
+            'suffix'      => $userHasSplitName
+                ? ($cleanField($spMeta['user_suffix'] ?? '') ?: $cleanField($userMeta['suffix'] ?? ''))
+                : ($cleanField($spMeta['suffix'] ?? '') ?: $cleanField($rosterMeta['suffix'] ?? '')),
+            'full_name'   => $authoritativeFullName,
         ];
         $regParts = resolvePersonNameParts([], $regSource);
         $regFirst = $cleanField($regParts['firstName'] ?? '');
         $regMiddle = $cleanField($regParts['middleName'] ?? '');
         $regLast = $cleanField($regParts['lastName'] ?? '');
         $regSuffix = $cleanField($regParts['suffix'] ?? '');
-        $regFull = $cleanField($regParts['fullName'] ?? '') ?: $prefillName;
+        $regFull = $cleanField($regParts['fullName'] ?? '') ?: $authoritativeFullName;
 
         $prefill = [
             'name'                   => $regFull !== '' ? $regFull : $prefillName,
@@ -541,8 +553,10 @@ try {
         }
 
         // Fill empty personal fields cleanly from registered profile/user metadata if missing on sheet
-        if ($prefillName !== '') {
-            $sheet['name'] = $pickBestFullName([$sheet['name'] ?? '', $prefillName]);
+        if ($regFull !== '') {
+            $sheet['name'] = $regFull;
+        } elseif ($prefillName !== '') {
+            $sheet['name'] = $prefillName;
         }
         if ($cleanField($sheet['date_of_birth'] ?? '') === '' && $prefillDob !== '') $sheet['date_of_birth'] = $prefillDob;
         if (empty($sheet['age']) && $prefillAge !== null) $sheet['age'] = $prefillAge;
@@ -657,7 +671,7 @@ try {
         ');
         $spNameStmt->execute([$studentProfileId]);
         $regRow = $spNameStmt->fetch(PDO::FETCH_ASSOC) ?: [];
-        $existingProfileName = trim((string)($regRow['full_name'] ?: ($regRow['user_full_name'] ?? '')));
+        $existingProfileName = trim((string)($regRow['user_full_name'] ?: ($regRow['full_name'] ?? '')));
 
         if ($existingProfileName !== '' && strtolower($existingProfileName) !== 'guest') {
             $normPart = static function (string $s): string {
@@ -665,11 +679,16 @@ try {
                 $s = preg_replace('/\s+/', ' ', $s) ?? $s;
                 return rtrim($s, '.');
             };
+            $hasUserSplit = trim((string)($regRow['user_first_name'] ?? '')) !== '' && trim((string)($regRow['user_last_name'] ?? '')) !== '';
             $regParsed = resolvePersonNameParts([], [
-                'first_name'  => trim((string)($regRow['first_name'] ?: ($regRow['user_first_name'] ?? ''))),
-                'middle_name' => trim((string)($regRow['middle_name'] ?: ($regRow['user_middle_name'] ?? ''))),
-                'last_name'   => trim((string)($regRow['last_name'] ?: ($regRow['user_last_name'] ?? ''))),
-                'suffix'      => trim((string)($regRow['suffix'] ?: ($regRow['user_suffix'] ?? ''))),
+                'first_name'  => trim((string)($regRow['user_first_name'] ?: ($regRow['first_name'] ?? ''))),
+                'middle_name' => $hasUserSplit
+                    ? trim((string)($regRow['user_middle_name'] ?? ''))
+                    : trim((string)($regRow['middle_name'] ?? '')),
+                'last_name'   => trim((string)($regRow['user_last_name'] ?: ($regRow['last_name'] ?? ''))),
+                'suffix'      => $hasUserSplit
+                    ? trim((string)($regRow['user_suffix'] ?? ''))
+                    : trim((string)($regRow['suffix'] ?? '')),
                 'full_name'   => $existingProfileName,
             ]);
             $expFirst = $normPart((string)($regParsed['firstName'] ?? ''));

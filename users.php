@@ -2009,9 +2009,14 @@ try {
             $teacherUsername = trim($input['teacherUsername'] ?? ($input['teacher_username'] ?? ''));
             $teacherName = trim($input['teacherName'] ?? ($input['teacher_name'] ?? ''));
 
+            try {
+                ensureStudentProfileNameColumns($pdo);
+            } catch (Throwable $e) {}
+
             $stUpd = $pdo->prepare('
                 UPDATE student_profiles 
-                SET full_name = ?, email = ?, contact_number = ?,
+                SET full_name = ?, first_name = ?, middle_name = ?, last_name = ?, suffix = ?,
+                    email = ?, contact_number = ?,
                     company_assignment = CASE WHEN ? != "" THEN ? ELSE company_assignment END,
                     track = CASE WHEN ? != "" THEN ? ELSE track END,
                     teacher_id = CASE WHEN ? IS NOT NULL AND ? > 0 THEN ? ELSE teacher_id END,
@@ -2022,6 +2027,10 @@ try {
             ');
             $stUpd->execute([
                 $fullName,
+                $firstName !== '' ? $firstName : null,
+                $middleName !== '' ? $middleName : null,
+                $lastName !== '' ? $lastName : null,
+                $suffix !== '' ? $suffix : null,
                 $email !== '' ? $email : "{$username}@tshs.edu.ph",
                 $contactNumber !== '' ? $contactNumber : null,
                 $company, $company,
@@ -2036,9 +2045,33 @@ try {
                 $existing['full_name']
             ]);
 
+            // Keep existing Student Information Sheet name in sync with updated student account name
+            try {
+                $pdo->prepare('
+                    UPDATE student_information_sheets sis
+                    INNER JOIN student_profiles sp ON sp.id = sis.student_id
+                    SET sis.name = ?
+                    WHERE sp.user_id = ? OR sp.id = ?
+                ')->execute([$fullName, $id, $id]);
+            } catch (Throwable $e) {}
+
             if ($company !== '' && !in_array(strtolower($company), ['not assigned', 'unassigned', 'none', 'null'], true) && function_exists('syncCompanyMonitorStudents')) {
                 syncCompanyMonitorStudents($pdo, [$company]);
             }
+        }
+
+        if (session_status() === PHP_SESSION_NONE) {
+            @session_start();
+        }
+        if (isset($_SESSION['user']) && (($_SESSION['user']['id'] ?? 0) === $id || strtolower((string)($_SESSION['user']['username'] ?? '')) === strtolower($username))) {
+            $_SESSION['user']['fullName'] = $fullName;
+            $_SESSION['user']['full_name'] = $fullName;
+            $_SESSION['user']['firstName'] = $firstName !== '' ? $firstName : null;
+            $_SESSION['user']['middleName'] = $middleName !== '' ? $middleName : null;
+            $_SESSION['user']['lastName'] = $lastName !== '' ? $lastName : null;
+            $_SESSION['user']['suffix'] = $suffix !== '' ? $suffix : null;
+            $_SESSION['user']['email'] = $email !== '' ? $email : null;
+            $_SESSION['user']['contactNumber'] = $contactNumber !== '' ? $contactNumber : null;
         }
 
         logAudit($pdo, $actor['username'], $actor['userId'], 'Edit Account - ' . $fullName, 'user', $id);
