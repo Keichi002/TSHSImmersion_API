@@ -79,9 +79,70 @@ try {
     try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN make_up_location VARCHAR(255) NULL"); } catch (Throwable $e) {}
 
     $method = $_SERVER['REQUEST_METHOD'];
-    // Automatic shift auto-close, auto-timeout (8h credit), and auto-Absent batch writes
-    // are intentionally disabled: attendance must only be recorded via explicit Time In/Time Out
-    // or manual teacher/coordinator actions.
+    // Automatic shift auto-close and auto-timeout (8h credit) remain disabled:
+    // students must explicitly Time In and Time Out to earn hours.
+    // However, once the configured shift_end_time has passed on a scheduled workday,
+    // deployed active students with no attendance record for today are automatically marked Absent.
+    try {
+        $phpToday = date('Y-m-d');
+        $phpTime = date('H:i:s');
+        $phpDayShort = date('D', strtotime($phpToday));
+
+        $configuredShiftEnd = '17:00:00';
+        $wdList = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+        try {
+            $settRow = $pdo->query('SELECT shift_end_time, workdays FROM system_settings ORDER BY id ASC LIMIT 1')->fetch(PDO::FETCH_ASSOC);
+            if ($settRow) {
+                $rawEnd = trim((string)($settRow['shift_end_time'] ?? ''));
+                if (preg_match('/^\d{2}:\d{2}$/', $rawEnd)) {
+                    $configuredShiftEnd = $rawEnd . ':00';
+                } elseif (preg_match('/^\d{2}:\d{2}:\d{2}$/', $rawEnd)) {
+                    $configuredShiftEnd = $rawEnd;
+                }
+                $rawWd = trim((string)($settRow['workdays'] ?? ''));
+                if ($rawWd !== '') {
+                    $parsedWd = array_values(array_filter(array_map('trim', explode(',', $rawWd))));
+                    if (!empty($parsedWd)) {
+                        $wdList = $parsedWd;
+                    }
+                }
+            }
+        } catch (Throwable $e) {}
+
+        $isScheduledWorkday = in_array($phpDayShort, $wdList, true);
+        if ($isScheduledWorkday && $phpTime >= $configuredShiftEnd) {
+            $shiftEndLabel = date('g:i A', strtotime("{$phpToday} {$configuredShiftEnd}"));
+            $autoAbsentRemark = "Automatically marked Absent (Did not time in before shift end at {$shiftEndLabel})";
+            $pdo->prepare("
+                INSERT INTO dtr_records (
+                    student_id, student_name, username, lrn, section, company_name,
+                    teacher_id, teacher_username, shift_date, time_in, time_out,
+                    total_duration, hours_rendered, status, remarks
+                )
+                SELECT
+                    sp.id, sp.full_name, u.username, sp.lrn, sp.section, sp.company_assignment,
+                    sp.teacher_id, sp.teacher_username, ?, NULL, NULL,
+                    '0h 0m', 0.00, 'Absent', ?
+                FROM student_profiles sp
+                INNER JOIN users u ON u.id = sp.user_id
+                WHERE LOWER(TRIM(COALESCE(sp.status, ''))) = 'active'
+                  AND LOWER(TRIM(COALESCE(u.status, ''))) = 'active'
+                  AND sp.company_assignment IS NOT NULL
+                  AND TRIM(sp.company_assignment) != ''
+                  AND LOWER(TRIM(sp.company_assignment)) NOT IN ('not assigned', 'unassigned', 'none', 'null')
+                  AND (u.created_at IS NULL OR u.created_at <= ?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dtr_records d
+                      WHERE (
+                          (d.student_id IS NOT NULL AND d.student_id = sp.id)
+                          OR LOWER(TRIM(COALESCE(d.username, ''))) = LOWER(TRIM(u.username))
+                          OR LOWER(TRIM(COALESCE(d.student_name, ''))) = LOWER(TRIM(sp.full_name))
+                      )
+                        AND d.shift_date = ?
+                  )
+            ")->execute([$phpToday, $autoAbsentRemark, "{$phpToday} {$configuredShiftEnd}", $phpToday]);
+        }
+    } catch (Throwable $e) {}
   
 
     function formatTime12H(?string $timeStr): ?string {

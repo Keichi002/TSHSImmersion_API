@@ -191,47 +191,57 @@ try {
             jsonError('Unauthorized: Only teachers or admins can trigger absence detection.', 403);
         }
 
-        if (empty($input['manual'])) {
-            jsonSuccess([
-                'detected' => 0,
-                'message' => 'Automatic absence detection is disabled. Run Absence Check manually to audit attendance.',
-                'studentNames' => []
-            ]);
-        }
-
-        $settStmt = $pdo->query("SELECT shift_start_time, late_threshold_minutes, workdays FROM system_settings ORDER BY id ASC LIMIT 1");
+        $settStmt = $pdo->query("SELECT shift_start_time, shift_end_time, late_threshold_minutes, workdays FROM system_settings ORDER BY id ASC LIMIT 1");
         $settings = $settStmt->fetch(PDO::FETCH_ASSOC) ?: [
             'shift_start_time' => '08:00:00',
+            'shift_end_time' => '17:00:00',
             'late_threshold_minutes' => 15,
             'workdays' => 'Mon,Tue,Wed,Thu,Fri'
         ];
 
         $shiftStart = $settings['shift_start_time'] ?? '08:00:00';
+        $shiftEnd = trim((string)($settings['shift_end_time'] ?? '17:00:00'));
+        if (preg_match('/^\d{2}:\d{2}$/', $shiftEnd)) {
+            $shiftEnd .= ':00';
+        } elseif (!preg_match('/^\d{2}:\d{2}:\d{2}$/', $shiftEnd)) {
+            $shiftEnd = '17:00:00';
+        }
         $lateThreshold = (int)($settings['late_threshold_minutes'] ?? 15);
         $workdays = array_map('trim', explode(',', $settings['workdays'] ?? 'Mon,Tue,Wed,Thu,Fri'));
 
         $todayDate = date('Y-m-d');
-        $todayDayOfWeek = date('D'); 
+        $todayDayOfWeek = date('D');
 
-        if (!in_array($todayDayOfWeek, $workdays)) {
+        if (!in_array($todayDayOfWeek, $workdays, true)) {
             jsonSuccess(['detected' => 0, 'message' => 'Today is not a scheduled work day.', 'studentNames' => []]);
         }
 
+        $isManualCheck = !empty($input['manual']);
         $thresholdTime = date('H:i:s', strtotime($shiftStart) + ($lateThreshold * 60));
         $currentTime = date('H:i:s');
 
-        if ($currentTime < $thresholdTime) {
+        if (!$isManualCheck && $currentTime < $shiftEnd) {
+            jsonSuccess([
+                'detected' => 0,
+                'message' => 'Shift has not ended yet for today.',
+                'studentNames' => []
+            ]);
+        }
+
+        if ($isManualCheck && $currentTime < $thresholdTime) {
             jsonSuccess(['detected' => 0, 'message' => 'Shift threshold not yet reached for today.', 'studentNames' => []]);
         }
 
-        $query = "SELECT sp.id, sp.full_name, sp.lrn, sp.section, sp.company_assignment, sp.teacher_username, u.username, u.id as user_id
+        $query = "SELECT sp.id, sp.full_name, sp.lrn, sp.section, sp.company_assignment, sp.teacher_id, sp.teacher_username, u.username, u.id as user_id
                   FROM student_profiles sp
-                  LEFT JOIN users u ON u.id = sp.user_id
-                  WHERE sp.status = 'active'
+                  INNER JOIN users u ON u.id = sp.user_id
+                  WHERE LOWER(TRIM(COALESCE(sp.status, ''))) = 'active'
+                    AND LOWER(TRIM(COALESCE(u.status, ''))) = 'active'
                     AND sp.company_assignment IS NOT NULL
                     AND TRIM(sp.company_assignment) != ''
-                    AND LOWER(TRIM(sp.company_assignment)) NOT IN ('not assigned', 'unassigned')";
-        $params = [];
+                    AND LOWER(TRIM(sp.company_assignment)) NOT IN ('not assigned', 'unassigned', 'none', 'null')
+                    AND (u.created_at IS NULL OR u.created_at <= ?)";
+        $params = ["{$todayDate} {$shiftEnd}"];
 
         if ($actorRole === 'teacher' && !empty($sessionUser['username'])) {
             $query .= " AND (sp.teacher_username = ? OR sp.monitor_username = ?)";
@@ -245,30 +255,38 @@ try {
 
         $detected = 0;
         $studentNames = [];
+        $shiftEndLabel = date('g:i A', strtotime("{$todayDate} {$shiftEnd}"));
+        $absentRemark = $isManualCheck
+            ? 'Marked absent via manual coordinator absence check'
+            : "Automatically marked Absent (Did not time in before shift end at {$shiftEndLabel})";
 
-        $dtrCheckStmt = $pdo->prepare("SELECT id, status, time_in FROM dtr_records WHERE (username = ? OR student_name = ?) AND shift_date = ? LIMIT 1");
+        $dtrCheckStmt = $pdo->prepare("SELECT id, status, time_in FROM dtr_records WHERE (student_id = ? OR LOWER(TRIM(COALESCE(username, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(student_name, ''))) = LOWER(TRIM(?))) AND shift_date = ? LIMIT 1");
         $dtrInsertStmt = $pdo->prepare("
-            INSERT INTO dtr_records 
-            (student_name, username, lrn, section, company_name, shift_date, status, hours_rendered, verification_status, remarks, verification_method)
-            VALUES (?, ?, ?, ?, ?, ?, 'Absent', 0.00, 'Pending', 'Marked absent via manual coordinator absence check', 'teacher')
+            INSERT INTO dtr_records
+            (student_id, student_name, username, lrn, section, company_name, teacher_id, teacher_username, shift_date, time_in, time_out, total_duration, hours_rendered, status, remarks, verification_method)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '0h 0m', 0.00, 'Absent', ?, ?)
         ");
 
         foreach ($activeStudents as $student) {
             $sUser = $student['username'] ?: $student['full_name'];
             $sName = $student['full_name'];
 
-            $dtrCheckStmt->execute([$sUser, $sName, $todayDate]);
+            $dtrCheckStmt->execute([(int)$student['id'], $sUser, $sName, $todayDate]);
             $existingDtr = $dtrCheckStmt->fetch(PDO::FETCH_ASSOC);
 
             if (!$existingDtr) {
-                
                 $dtrInsertStmt->execute([
+                    (int)$student['id'],
                     $sName,
                     $sUser,
                     $student['lrn'] ?? '',
                     $student['section'] ?? '',
-                    $student['company_assignment'] ?? 'Not Assigned',
-                    $todayDate
+                    $student['company_assignment'] ?? '',
+                    !empty($student['teacher_id']) ? (int)$student['teacher_id'] : null,
+                    $student['teacher_username'] ?? null,
+                    $todayDate,
+                    $absentRemark,
+                    $isManualCheck ? 'teacher' : 'system'
                 ]);
                 $newDtrId = (int)$pdo->lastInsertId();
 
@@ -279,7 +297,7 @@ try {
                         'student',
                         'absence_alert',
                         'Absence Recorded for Today',
-                        "You have been marked absent for today ({$todayDate}) because no time-in was detected past {$thresholdTime}. Please submit your absence explanation.",
+                        "You have been marked absent for today ({$todayDate}) because no attendance was recorded before shift end ({$shiftEndLabel}). Please submit your absence explanation.",
                         $newDtrId
                     );
                 }
@@ -291,7 +309,7 @@ try {
                         'teacher',
                         'student_absent',
                         'Student Marked Absent',
-                        "Student {$sName} ({$student['section']}) was automatically marked absent for {$todayDate}.",
+                        "Student {$sName} ({$student['section']}) was marked absent for {$todayDate}.",
                         $newDtrId
                     );
                 }
