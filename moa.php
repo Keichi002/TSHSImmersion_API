@@ -154,6 +154,24 @@ function resolveMoaUserRecord(PDO $pdo, array $sessionUser): ?array
     return null;
 }
 
+function fetchActivePartnersWithSlotCounts(PDO $pdo): array
+{
+    $stmt = $pdo->query('
+        SELECT p.*,
+               COUNT(DISTINCT sp.id) AS slots_taken,
+               GREATEST(0, p.slots_available - COUNT(DISTINCT sp.id)) AS slots_remaining
+        FROM partners p
+        LEFT JOIN student_profiles sp ON (
+            LOWER(TRIM(COALESCE(sp.company_assignment, ""))) = LOWER(TRIM(p.company_name))
+            OR (TRIM(COALESCE(sp.company_assignment, "")) = "" AND sp.partner_id = p.id)
+        ) AND sp.status = "active"
+        WHERE p.is_active = 1
+        GROUP BY p.id
+        ORDER BY p.company_name ASC
+    ');
+    return $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+}
+
 function resolveMonitorAssignedCompanies(PDO $pdo, array $userRow): array
 {
     $uid = (int) ($userRow['id'] ?? 0);
@@ -208,8 +226,7 @@ function resolveMonitorAssignedCompanies(PDO $pdo, array $userRow): array
         return [];
     }
 
-    $partnersStmt = $pdo->query('SELECT * FROM partners WHERE is_active = 1 ORDER BY company_name ASC');
-    $allPartners = $partnersStmt->fetchAll(PDO::FETCH_ASSOC);
+    $allPartners = fetchActivePartnersWithSlotCounts($pdo);
 
     $matched = [];
     foreach ($allPartners as $p) {
@@ -290,6 +307,8 @@ function handleGovIdUpload(): ?string
 try {
     $pdo    = getConnection();
     $actor  = requireAuth(['admin', 'teacher', 'monitor', 'adviser', 'coordinator', 'supervisor']);
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
     $method = $_SERVER['REQUEST_METHOD'];
     $action = trim((string) ($_GET['action'] ?? ''));
 
@@ -432,6 +451,8 @@ function resolveMoaDocumentTarget(PDO $pdo, array $userRow, int $subId, int $par
 
     if ($method === 'GET' && $action === 'download') {
         $sessionUser = requireAuth(['admin', 'teacher', 'monitor', 'adviser', 'coordinator', 'supervisor']);
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+        header('Pragma: no-cache');
         $userRow = resolveMoaUserRecord($pdo, $sessionUser);
         if (!$userRow) {
             jsonError('Authenticated user not found.', 401);
@@ -450,6 +471,8 @@ function resolveMoaDocumentTarget(PDO $pdo, array $userRow, int $subId, int $par
 
     if ($method === 'GET' && $action === 'preview') {
         $sessionUser = requireAuth(['admin', 'teacher', 'monitor', 'adviser', 'coordinator', 'supervisor']);
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+        header('Pragma: no-cache');
         $userRow = resolveMoaUserRecord($pdo, $sessionUser);
         if (!$userRow) {
             jsonError('Authenticated user not found.', 401);
@@ -575,6 +598,8 @@ function resolveMoaDocumentTarget(PDO $pdo, array $userRow, int $subId, int $par
 
     if ($method === 'GET' && $action === 'submissions') {
         $sessionUser = requireAuth(['admin', 'teacher', 'monitor', 'adviser', 'coordinator', 'supervisor']);
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+        header('Pragma: no-cache');
         $userRow = resolveMoaUserRecord($pdo, $sessionUser);
         if (!$userRow) {
             jsonError('Authenticated user not found.', 401);
@@ -589,8 +614,7 @@ function resolveMoaDocumentTarget(PDO $pdo, array $userRow, int $subId, int $par
 
         reconcileAcknowledgedPartnerMoas($pdo);
 
-        $allPartnersStmt = $pdo->query('SELECT * FROM partners WHERE is_active = 1 ORDER BY company_name ASC');
-        $allPartners = array_map('mapPartnerRow', $allPartnersStmt->fetchAll(PDO::FETCH_ASSOC));
+        $allPartners = array_map('mapPartnerRow', fetchActivePartnersWithSlotCounts($pdo));
 
         $assignedCompanies = $isScopedMonitorRole ? resolveMonitorAssignedCompanies($pdo, $userRow) : [];
         $availableCompanies = $isScopedMonitorRole ? $assignedCompanies : $allPartners;

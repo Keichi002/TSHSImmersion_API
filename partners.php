@@ -37,6 +37,27 @@ function normalizeMoaStatus(string $rawStatus, string $fallback = 'active'): str
     return $normFallback;
 }
 
+function queryPartnersWithSlotCounts(PDO $pdo, string $whereSql = '', array $params = []): array
+{
+    $sql = '
+        SELECT p.*,
+               COUNT(DISTINCT sp.id) AS slots_taken,
+               GREATEST(0, p.slots_available - COUNT(DISTINCT sp.id)) AS slots_remaining
+        FROM partners p
+        LEFT JOIN student_profiles sp ON (
+            LOWER(TRIM(COALESCE(sp.company_assignment, ""))) = LOWER(TRIM(p.company_name))
+            OR (TRIM(COALESCE(sp.company_assignment, "")) = "" AND sp.partner_id = p.id)
+        ) AND sp.status = "active"
+    ';
+    if ($whereSql !== '') {
+        $sql .= ' WHERE ' . $whereSql;
+    }
+    $sql .= ' GROUP BY p.id ORDER BY p.company_name ASC';
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+}
+
 try {
     $pdo = getConnection();
 
@@ -49,6 +70,8 @@ try {
 
     if ($method === 'GET') {
         $sessionUser = requireAuth(['admin', 'teacher', 'supervisor', 'student', 'monitor', 'coordinator', 'adviser']);
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+        header('Pragma: no-cache');
 
         $companyForSupervisors = trim($_GET['company'] ?? ($_GET['company_name'] ?? ''));
         if (isset($_GET['supervisors']) || (isset($_GET['action']) && $_GET['action'] === 'supervisors')) {
@@ -67,17 +90,8 @@ try {
         }
         if (isset($_GET['id'])) {
             reconcileAcknowledgedPartnerMoas($pdo);
-            $stmt = $pdo->prepare('
-                SELECT p.*, 
-                       COUNT(sp.id) as slots_taken,
-                       GREATEST(0, p.slots_available - COUNT(sp.id)) as slots_remaining
-                FROM partners p
-                LEFT JOIN student_profiles sp ON (LOWER(TRIM(COALESCE(sp.company_assignment, ""))) = LOWER(TRIM(p.company_name)) OR (TRIM(COALESCE(sp.company_assignment, "")) = "" AND sp.partner_id = p.id)) AND sp.status = "active"
-                WHERE p.id = ?
-                GROUP BY p.id
-            ');
-            $stmt->execute([(int) $_GET['id']]);
-            $row = $stmt->fetch();
+            $matchedRows = queryPartnersWithSlotCounts($pdo, 'p.id = ?', [(int) $_GET['id']]);
+            $row = $matchedRows[0] ?? null;
             if (!$row) {
                 jsonError('Partner not found.', 404);
             }
@@ -90,19 +104,8 @@ try {
 
         reconcileAcknowledgedPartnerMoas($pdo);
         $includeInactive = isset($_GET['include_inactive']) && ($_GET['include_inactive'] === '1' || $_GET['include_inactive'] === 'true');
-        $query = '
-            SELECT p.*, 
-                   COUNT(sp.id) as slots_taken,
-                   GREATEST(0, p.slots_available - COUNT(sp.id)) as slots_remaining
-            FROM partners p
-            LEFT JOIN student_profiles sp ON (sp.partner_id = p.id OR LOWER(TRIM(sp.company_assignment)) = LOWER(TRIM(p.company_name))) AND sp.status = "active"
-        ';
-        if (!$includeInactive) {
-            $query .= ' WHERE p.is_active = 1';
-        }
-        $query .= ' GROUP BY p.id ORDER BY p.company_name ASC';
-        $stmt = $pdo->query($query);
-        $rows = array_map('mapPartnerRow', $stmt->fetchAll());
+        $rawRows = queryPartnersWithSlotCounts($pdo, $includeInactive ? '' : 'p.is_active = 1');
+        $rows = array_map('mapPartnerRow', $rawRows);
         jsonSuccess($rows);
     }
 
