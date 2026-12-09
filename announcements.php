@@ -65,6 +65,93 @@ function isTeacherAnnouncementAuthorRole(?string $role): bool
     return $norm !== '' && in_array($norm, getTeacherAnnouncementAuthorRoles(), true);
 }
 
+function normalizeAnnouncementCallerRole(?string $role, ?string $subRole = ''): string
+{
+    $r = strtolower(trim((string) ($role ?? '')));
+    $sr = strtolower(trim((string) ($subRole ?? '')));
+    if (in_array($r, ['monitor', 'teacher_monitor', 'teacher monitor'], true) || $sr === 'monitor') {
+        return 'monitor';
+    }
+    if (in_array($r, ['teacher', 'adviser', 'teacher_adviser', 'teacher adviser', 'coordinator'], true)) {
+        return 'teacher';
+    }
+    return $r;
+}
+
+function normalizeAnnouncementAudienceBucket(?string $audience, ?string $targetValue = ''): string
+{
+    $raw = strtolower(trim((string) ($audience ?? '')));
+    if ($raw === '' && $targetValue !== null) {
+        $raw = strtolower(trim((string) $targetValue));
+    }
+    if (in_array($raw, ['monitor', 'monitors', 'teacher monitor', 'teacher monitors', 'teacher_monitor', 'teacher_monitors', 'teacher monitors only'], true)) {
+        return 'monitor';
+    }
+    if (in_array($raw, ['teachers & monitors', 'teachers and monitors', 'all teachers and monitors'], true)) {
+        return 'teachers_and_monitors';
+    }
+    if (in_array($raw, ['teacher', 'teachers', 'adviser', 'advisers', 'teacher adviser', 'teacher advisers', 'teacher advisers only'], true)) {
+        return 'teacher';
+    }
+    if (in_array($raw, ['student', 'students', 'student intern', 'student interns', 'student interns only'], true)) {
+        return 'student';
+    }
+    if (in_array($raw, ['supervisor', 'supervisors', 'industry supervisor', 'industry supervisors', 'industry supervisors only'], true)) {
+        return 'supervisor';
+    }
+    return 'everyone';
+}
+
+function buildAnnouncementAudienceSqlForRole(string $effectiveRole): string
+{
+    $norm = normalizeAnnouncementCallerRole($effectiveRole);
+    $everyoneList = "'everyone', 'all', 'all portals', 'all users', 'all portal users'";
+    if ($norm === 'student') {
+        $vals = "{$everyoneList}, 'student', 'students', 'student intern', 'student interns', 'student interns only'";
+    } elseif ($norm === 'monitor') {
+        $vals = "{$everyoneList}, 'monitor', 'monitors', 'teacher monitor', 'teacher monitors', 'teacher_monitor', 'teacher_monitors', 'teacher monitors only', 'teachers & monitors', 'teachers and monitors'";
+    } elseif ($norm === 'teacher') {
+        $vals = "{$everyoneList}, 'teacher', 'teachers', 'adviser', 'advisers', 'teacher adviser', 'teacher advisers', 'teacher advisers only', 'teachers & monitors', 'teachers and monitors'";
+    } elseif ($norm === 'supervisor') {
+        $vals = "{$everyoneList}, 'supervisor', 'supervisors', 'industry supervisor', 'industry supervisors', 'industry supervisors only'";
+    } else {
+        $vals = $everyoneList;
+    }
+    return "(LOWER(TRIM(COALESCE(a.audience, ''))) IN ({$vals}) OR (TRIM(COALESCE(a.audience, '')) = '' AND LOWER(TRIM(COALESCE(a.target_value, ''))) IN ({$vals})))";
+}
+
+function resolveAdminAnnouncementRecipients(PDO $pdo, string $audience, string $targetValue = '', array $specificUsernames = []): array
+{
+    if (!empty($specificUsernames)) {
+        $cleanList = array_values(array_filter(array_map('strval', $specificUsernames), static fn($u) => trim($u) !== ''));
+        if (!empty($cleanList)) {
+            $inP = implode(',', array_fill(0, count($cleanList), '?'));
+            $aQuery = $pdo->prepare("SELECT id, username, role, sub_role FROM users WHERE username IN ({$inP}) AND LOWER(TRIM(status)) = 'active'");
+            $aQuery->execute($cleanList);
+            return $aQuery->fetchAll(PDO::FETCH_ASSOC);
+        }
+    }
+
+    $bucket = normalizeAnnouncementAudienceBucket($audience, $targetValue);
+    if ($bucket === 'student') {
+        return $pdo->query("SELECT id, username, role, sub_role FROM users WHERE LOWER(TRIM(role)) = 'student' AND LOWER(TRIM(status)) = 'active'")->fetchAll(PDO::FETCH_ASSOC);
+    }
+    if ($bucket === 'monitor') {
+        return $pdo->query("SELECT id, username, role, sub_role FROM users WHERE LOWER(TRIM(status)) = 'active' AND (LOWER(TRIM(COALESCE(role, ''))) IN ('monitor', 'teacher_monitor', 'teacher monitor') OR LOWER(TRIM(COALESCE(sub_role, ''))) = 'monitor')")->fetchAll(PDO::FETCH_ASSOC);
+    }
+    if ($bucket === 'teacher') {
+        return $pdo->query("SELECT id, username, role, sub_role FROM users WHERE LOWER(TRIM(status)) = 'active' AND LOWER(TRIM(COALESCE(role, ''))) IN ('teacher', 'adviser', 'teacher_adviser', 'teacher adviser') AND LOWER(TRIM(COALESCE(sub_role, ''))) != 'monitor'")->fetchAll(PDO::FETCH_ASSOC);
+    }
+    if ($bucket === 'teachers_and_monitors') {
+        return $pdo->query("SELECT id, username, role, sub_role FROM users WHERE LOWER(TRIM(status)) = 'active' AND (LOWER(TRIM(COALESCE(role, ''))) IN ('teacher', 'adviser', 'monitor', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor') OR LOWER(TRIM(COALESCE(sub_role, ''))) = 'monitor')")->fetchAll(PDO::FETCH_ASSOC);
+    }
+    if ($bucket === 'supervisor') {
+        return $pdo->query("SELECT id, username, role, sub_role FROM users WHERE LOWER(TRIM(role)) = 'supervisor' AND LOWER(TRIM(status)) = 'active'")->fetchAll(PDO::FETCH_ASSOC);
+    }
+    return $pdo->query("SELECT id, username, role, sub_role FROM users WHERE LOWER(TRIM(status)) = 'active'")->fetchAll(PDO::FETCH_ASSOC);
+}
+
+if (!defined('ANNOUNCEMENTS_HELPERS_ONLY')) {
 try {
     $pdo = getConnection();
     ensureAnnouncementImageColumn($pdo);
@@ -76,12 +163,25 @@ try {
     
     if ($method === 'GET') {
         $id = isset($_GET['id']) ? (int)$_GET['id'] : null;
-        $role = strtolower(trim($_GET['role'] ?? ($sessionUser['role'] ?? '')));
+        $rawRole = strtolower(trim($_GET['role'] ?? ($sessionUser['role'] ?? '')));
+        $rawSubRole = strtolower(trim($_GET['sub_role'] ?? ($_GET['subRole'] ?? ($sessionUser['sub_role'] ?? ($sessionUser['subRole'] ?? '')))));
         $username = trim($_GET['username'] ?? ($sessionUser['username'] ?? ''));
         $audience = trim($_GET['audience'] ?? '');
         $isInbox = isset($_GET['my_inbox']) && ($_GET['my_inbox'] === '1' || $_GET['my_inbox'] === 'true');
         $isSentByMe = isset($_GET['sent_by_me']) && ($_GET['sent_by_me'] === '1' || $_GET['sent_by_me'] === 'true');
         $authorUser = trim($_GET['author'] ?? ($_GET['author_username'] ?? ''));
+
+        if ($username !== '' && ($rawRole === '' || ($rawRole === 'teacher' && $rawSubRole === ''))) {
+            try {
+                $rStmt = $pdo->prepare('SELECT role, sub_role FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+                $rStmt->execute([$username]);
+                if ($rRow = $rStmt->fetch(PDO::FETCH_ASSOC)) {
+                    if ($rawRole === '') $rawRole = strtolower(trim((string)($rRow['role'] ?? '')));
+                    if ($rawSubRole === '') $rawSubRole = strtolower(trim((string)($rRow['sub_role'] ?? '')));
+                }
+            } catch (Throwable $e) {}
+        }
+        $role = normalizeAnnouncementCallerRole($rawRole, $rawSubRole);
 
         if ($id) {
             $stmt = $pdo->prepare('SELECT * FROM announcements WHERE id = ?');
@@ -212,6 +312,9 @@ try {
             $adminExcludeSql = $role === 'admin'
                 ? " AND LOWER(TRIM(COALESCE(a.author_role, 'admin'))) NOT IN ({$teacherRoleSqlList}) "
                 : '';
+            $inboxAudienceSql = $role === 'admin'
+                ? '1=1'
+                : buildAnnouncementAudienceSqlForRole($role ?: 'student');
 
             $stmt = $pdo->prepare("
                 SELECT DISTINCT a.*, 
@@ -223,22 +326,18 @@ try {
                 WHERE LOWER(a.status) = 'published'
                   {$adminExcludeSql}
                   AND (
-                      LOWER(TRIM(ar.username)) = LOWER(?)
+                      (LOWER(TRIM(COALESCE(a.author_role, 'admin'))) IN ({$teacherRoleSqlList}) AND LOWER(TRIM(ar.username)) = LOWER(?))
                       OR (
                           LOWER(TRIM(COALESCE(a.author_role, 'admin'))) NOT IN ({$teacherRoleSqlList})
                           AND (
-                              LOWER(a.audience) IN ('everyone', 'all')
-                              OR LOWER(a.audience) LIKE ?
-                              OR (LOWER(COALESCE(a.target_type, '')) = 'role' AND LOWER(COALESCE(a.target_value, '')) = ?)
-                              OR LOWER(COALESCE(a.target_value, '')) IN ('everyone', 'all', 'all users', 'all portal users')
-                              OR LOWER(COALESCE(a.target_value, '')) LIKE ?
+                              {$inboxAudienceSql}
+                              OR (LOWER(TRIM(COALESCE(a.target_type, ''))) = 'specific' AND LOWER(TRIM(ar.username)) = LOWER(?))
                           )
                       )
                   )
                 ORDER BY a.created_at DESC
             ");
-            $roleParam = '%' . ($role ?: 'student') . '%';
-            $stmt->execute([$username, $username, $roleParam, $role ?: 'student', $roleParam]);
+            $stmt->execute([$username, $username, $username]);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
             $data = array_map(function($r) {
@@ -274,10 +373,9 @@ try {
         $conditions = [];
 
         if ($role !== '' && strtolower($role) !== 'admin') {
-            $normRole = strtolower($role);
-            $conditions[] = "(a.audience = 'Everyone' OR a.audience = 'all' OR LOWER(a.audience) LIKE ?)";
-            $params[] = '%' . $normRole . '%';
-            $conditions[] = "a.status = 'Published'";
+            $conditions[] = "LOWER(TRIM(COALESCE(a.author_role, 'admin'))) NOT IN ('teacher', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor', 'adviser', 'monitor', 'coordinator')";
+            $conditions[] = buildAnnouncementAudienceSqlForRole($role);
+            $conditions[] = "LOWER(a.status) = 'published'";
         } else {
             if ($role === 'admin') {
                 $conditions[] = "LOWER(TRIM(COALESCE(a.author_role, 'admin'))) NOT IN ('teacher', 'teacher_adviser', 'teacher adviser', 'teacher_monitor', 'teacher monitor', 'adviser', 'monitor', 'coordinator')";
@@ -505,60 +603,48 @@ try {
                 // DO NOT fall back to school-wide students! A teacher must only reach students they manage.
             }
         } else {
-            
-            if (!empty($specificUsernames) && is_array($specificUsernames)) {
-                $inP = implode(',', array_fill(0, count($specificUsernames), '?'));
-                $aQuery = $pdo->prepare("SELECT id, username, role FROM users WHERE username IN ({$inP}) AND status = 'active'");
-                $aQuery->execute($specificUsernames);
-                $recipients = $aQuery->fetchAll(PDO::FETCH_ASSOC);
-            } elseif ($audience === 'Students' || strtolower($audience) === 'students' || $targetValue === 'students') {
-                $aQuery = $pdo->query("SELECT id, username, role FROM users WHERE role = 'student' AND status = 'active'");
-                $recipients = $aQuery->fetchAll(PDO::FETCH_ASSOC);
-            } elseif ($audience === 'Teachers' || strtolower($audience) === 'teachers' || $targetValue === 'teachers') {
-                $aQuery = $pdo->query("SELECT id, username, role FROM users WHERE role = 'teacher' AND status = 'active'");
-                $recipients = $aQuery->fetchAll(PDO::FETCH_ASSOC);
-            } elseif ($audience === 'Supervisors' || strtolower($audience) === 'supervisors' || $targetValue === 'supervisors') {
-                $aQuery = $pdo->query("SELECT id, username, role FROM users WHERE role = 'supervisor' AND status = 'active'");
-                $recipients = $aQuery->fetchAll(PDO::FETCH_ASSOC);
-            } else {
-                
-                $aQuery = $pdo->query("SELECT id, username, role FROM users WHERE status = 'active'");
-                $recipients = $aQuery->fetchAll(PDO::FETCH_ASSOC);
-            }
+            $recipients = resolveAdminAnnouncementRecipients(
+                $pdo,
+                $audience,
+                $targetValue,
+                is_array($specificUsernames) ? $specificUsernames : []
+            );
         }
 
-        $insRec = $pdo->prepare("
-            INSERT INTO announcement_recipients (announcement_id, user_id, username, role, is_read)
-            VALUES (?, ?, ?, ?, 0)
-            ON DUPLICATE KEY UPDATE is_read = 0
-        ");
-
         $deliveredCount = 0;
-        foreach ($recipients as $rec) {
-            $rUsername = $rec['username'] ?? '';
-            $rRole = $rec['role'] ?? 'student';
-            $rId = isset($rec['id']) ? (int)$rec['id'] : null;
+        if (strtolower(trim($status)) === 'published') {
+            $insRec = $pdo->prepare("
+                INSERT INTO announcement_recipients (announcement_id, user_id, username, role, is_read)
+                VALUES (?, ?, ?, ?, 0)
+                ON DUPLICATE KEY UPDATE is_read = 0
+            ");
 
-            if ($rUsername === '' || $rUsername === $actor['username']) {
-                continue;
+            foreach ($recipients as $rec) {
+                $rUsername = $rec['username'] ?? '';
+                $rRole = normalizeAnnouncementCallerRole($rec['role'] ?? 'student', $rec['sub_role'] ?? '');
+                $rId = isset($rec['id']) ? (int)$rec['id'] : null;
+
+                if ($rUsername === '' || $rUsername === $actor['username']) {
+                    continue;
+                }
+                if ($isTeacherAuthor && $rRole !== 'student') {
+                    continue;
+                }
+
+                $insRec->execute([$announcementId, $rId, $rUsername, $rRole]);
+
+                createNotification(
+                    $pdo,
+                    $rUsername,
+                    $rRole,
+                    'announcement',
+                    "New Announcement: {$title}",
+                    "From {$authorName}: " . mb_strimwidth($message, 0, 100, '...'),
+                    $announcementId
+                );
+
+                $deliveredCount++;
             }
-            if ($isTeacherAuthor && strtolower(trim((string) $rRole)) !== 'student') {
-                continue;
-            }
-
-            $insRec->execute([$announcementId, $rId, $rUsername, $rRole]);
-
-            createNotification(
-                $pdo,
-                $rUsername,
-                $rRole,
-                'announcement',
-                "New Announcement: {$title}",
-                "From {$authorName}: " . mb_strimwidth($message, 0, 100, '...'),
-                $announcementId
-            );
-
-            $deliveredCount++;
         }
 
         logAudit(
@@ -663,17 +749,57 @@ try {
         $status = trim($input['status'] ?? $existing['status']);
         $now = date('Y-m-d H:i:s');
 
+        $isExistingTeacherAuthor = isTeacherAnnouncementAuthorRole($existing['author_role'] ?? 'admin');
+        $targetValue = !$isExistingTeacherAuthor ? $audience : ($existing['target_value'] ?? null);
+
         $updateStmt = $pdo->prepare('
             UPDATE announcements
-            SET title = ?, audience = ?, priority = ?, message = ?, image_data = ?, status = ?, updated_at = ?
+            SET title = ?, audience = ?, target_value = ?, priority = ?, message = ?, image_data = ?, status = ?, updated_at = ?
             WHERE id = ?
         ');
-        $updateStmt->execute([$title, $audience, $priority, $message, $imageData, $status, $now, $id]);
+        $updateStmt->execute([$title, $audience, $targetValue, $priority, $message, $imageData, $status, $now, $id]);
+
+        if (!$isExistingTeacherAuthor) {
+            $audienceChanged = strtolower(trim((string)($existing['audience'] ?? ''))) !== strtolower(trim($audience));
+            $justPublished = strtolower(trim((string)($existing['status'] ?? ''))) !== 'published' && strtolower(trim($status)) === 'published';
+            if ($audienceChanged || $justPublished) {
+                try {
+                    $pdo->prepare('DELETE FROM announcement_recipients WHERE announcement_id = ?')->execute([$id]);
+                    if ($audienceChanged) {
+                        $pdo->prepare("DELETE FROM notifications WHERE type = 'announcement' AND related_id = ?")->execute([(string)$id]);
+                    }
+                    if (strtolower(trim($status)) === 'published') {
+                        $newRecipients = resolveAdminAnnouncementRecipients($pdo, $audience, (string)$targetValue, []);
+                        $insRec = $pdo->prepare("
+                            INSERT INTO announcement_recipients (announcement_id, user_id, username, role, is_read)
+                            VALUES (?, ?, ?, ?, 0)
+                            ON DUPLICATE KEY UPDATE is_read = 0
+                        ");
+                        foreach ($newRecipients as $rec) {
+                            $rUsername = $rec['username'] ?? '';
+                            $rRole = normalizeAnnouncementCallerRole($rec['role'] ?? 'student', $rec['sub_role'] ?? '');
+                            $rId = isset($rec['id']) ? (int)$rec['id'] : null;
+                            if ($rUsername === '' || $rUsername === ($actor['username'] ?? '')) continue;
+                            $insRec->execute([$id, $rId, $rUsername, $rRole]);
+                            createNotification(
+                                $pdo,
+                                $rUsername,
+                                $rRole,
+                                'announcement',
+                                "New Announcement: {$title}",
+                                "From " . ($existing['author_name'] ?? 'System Coordinator') . ": " . mb_strimwidth($message, 0, 100, '...'),
+                                $id
+                            );
+                        }
+                    }
+                } catch (Throwable $e) {}
+            }
+        }
 
         logAudit(
             $pdo,
             $actor['username'],
-            $actor['userId'],
+            $actor['userId'] ?? ($actor['id'] ?? null),
             'Updated announcement',
             'announcement',
             $id,
@@ -728,7 +854,7 @@ try {
         logAudit(
             $pdo,
             $actor['username'],
-            $actor['userId'],
+            $actor['userId'] ?? ($actor['id'] ?? null),
             'Deleted announcement',
             'announcement',
             $id,
@@ -742,5 +868,6 @@ try {
     jsonError('Method not allowed.', 405);
 } catch (Throwable $e) {
     jsonError($e->getMessage(), 500);
+}
 }
 
