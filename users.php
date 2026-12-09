@@ -28,63 +28,6 @@ function formatRole(string $role): string
     };
 }
 
-function countTeacherAssignedStudents(PDO $pdo, array $teacherRow): int
-{
-    $uId = (int)($teacherRow['id'] ?? 0);
-    $uUsername = trim((string)($teacherRow['username'] ?? ''));
-    $uFullName = trim((string)($teacherRow['full_name'] ?? ($teacherRow['fullName'] ?? '')));
-
-    if ($uId <= 0 && $uUsername === '' && $uFullName === '') {
-        return 0;
-    }
-
-    try {
-        $stmt = $pdo->prepare("
-            SELECT COUNT(DISTINCT sp.id)
-            FROM student_profiles sp
-            LEFT JOIN users su ON su.id = sp.user_id
-            WHERE (
-                (sp.teacher_id = ? AND sp.teacher_id > 0)
-                OR (? != '' AND LOWER(TRIM(COALESCE(sp.teacher_username, ''))) = LOWER(TRIM(?)))
-                OR (? != '' AND LOWER(TRIM(COALESCE(sp.teacher_name, ''))) = LOWER(TRIM(?)))
-            )
-              AND LOWER(TRIM(COALESCE(sp.status, 'active'))) NOT IN ('deleted', 'archived')
-              AND (sp.user_id IS NULL OR sp.user_id = 0 OR (su.id IS NOT NULL AND LOWER(TRIM(COALESCE(su.status, 'active'))) != 'deleted'))
-        ");
-        $stmt->execute([$uId, $uUsername, $uUsername, $uFullName, $uFullName]);
-        return (int)$stmt->fetchColumn();
-    } catch (Throwable $e) {
-        return 0;
-    }
-}
-
-function clearDeletedTeacherFromAcademicRecords(PDO $pdo, array $teacherRow): void
-{
-    $uFullName = trim((string)($teacherRow['full_name'] ?? ($teacherRow['fullName'] ?? '')));
-    $uUsername = trim((string)($teacherRow['username'] ?? ''));
-    $uSection = trim((string)($teacherRow['section_assignment'] ?? ($teacherRow['sectionAssignment'] ?? '')));
-    $uTrack = trim((string)($teacherRow['track'] ?? ''));
-
-    try {
-        if ($uFullName !== '' || $uUsername !== '') {
-            $pdo->prepare("
-                UPDATE academic_records
-                SET teacher_name = NULL
-                WHERE (? != '' AND LOWER(TRIM(COALESCE(teacher_name, ''))) = LOWER(TRIM(?)))
-                   OR (? != '' AND LOWER(TRIM(COALESCE(teacher_name, ''))) = LOWER(TRIM(?)))
-            ")->execute([$uFullName, $uFullName, $uUsername, $uUsername]);
-        }
-        if ($uSection !== '') {
-            $pdo->prepare("
-                UPDATE academic_records
-                SET teacher_name = NULL
-                WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?))
-                  AND (? = '' OR LOWER(REPLACE(TRIM(strand_code), ' ', '')) = LOWER(REPLACE(TRIM(?), ' ', '')))
-            ")->execute([$uSection, $uTrack, $uTrack]);
-        }
-    } catch (Throwable $e) {}
-}
-
 function findConflictingCompanyMonitor(PDO $pdo, array $assignedCompanies, int $excludeUserId = 0): ?array
 {
     $wantedMap = [];
@@ -684,7 +627,7 @@ try {
             $seenIds = [];
             if (!empty($cleanIds)) {
                 $inPh = implode(',', array_fill(0, count($cleanIds), '?'));
-                $sel = $pdo->prepare("SELECT id, username, full_name, email, role, sub_role, track, section_assignment FROM users WHERE id IN ({$inPh})");
+                $sel = $pdo->prepare("SELECT id, username, full_name, email, role FROM users WHERE id IN ({$inPh})");
                 $sel->execute($cleanIds);
                 foreach ($sel->fetchAll(PDO::FETCH_ASSOC) as $r) {
                     $matchedRows[] = $r;
@@ -693,7 +636,7 @@ try {
             }
             if (!empty($cleanUsernames)) {
                 $uPh = implode(',', array_fill(0, count($cleanUsernames), '?'));
-                $sel = $pdo->prepare("SELECT id, username, full_name, email, role, sub_role, track, section_assignment FROM users WHERE username IN ({$uPh})");
+                $sel = $pdo->prepare("SELECT id, username, full_name, email, role FROM users WHERE username IN ({$uPh})");
                 $sel->execute($cleanUsernames);
                 foreach ($sel->fetchAll(PDO::FETCH_ASSOC) as $r) {
                     if (!isset($seenIds[(int)$r['id']])) {
@@ -727,27 +670,6 @@ try {
                 }
             }
 
-            // Block deleting any teacher/adviser who still has assigned students
-            $blockedTeachers = [];
-            foreach ($targetRows as $chkRow) {
-                $chkRole = strtolower(trim((string)($chkRow['role'] ?? '')));
-                $chkSubRole = strtolower(trim((string)($chkRow['sub_role'] ?? '')));
-                if (in_array($chkRole, ['teacher', 'adviser', 'teacher_adviser', 'teacher adviser'], true) && $chkSubRole !== 'monitor') {
-                    $stuCnt = countTeacherAssignedStudents($pdo, $chkRow);
-                    if ($stuCnt > 0) {
-                        $label = trim((string)($chkRow['full_name'] ?? $chkRow['username'] ?? 'Teacher'));
-                        $blockedTeachers[] = "{$label} ({$stuCnt} student" . ($stuCnt === 1 ? '' : 's') . ")";
-                    }
-                }
-            }
-            if (!empty($blockedTeachers)) {
-                jsonError(
-                    'Cannot delete teacher account(s) with assigned students: ' . implode(', ', $blockedTeachers) . '. Please reassign their students to another adviser from the Teacher\'s Student Roster first.',
-                    409,
-                    ['code' => 'TEACHER_HAS_STUDENTS']
-                );
-            }
-
             $deletedUserIds = [];
             $deletedUsernames = [];
             $deletedNames = [];
@@ -769,12 +691,20 @@ try {
                             'fullName' => $uFullName,
                         ]);
                     } else {
-                        if (in_array($uRole, ['teacher', 'supervisor', 'adviser', 'monitor'], true)) {
+                        if ($uRole === 'teacher' || $uRole === 'supervisor' || $uRole === 'adviser') {
                             $pdo->prepare('UPDATE evaluations SET evaluator_id = 1 WHERE evaluator_id = ?')->execute([$uId]);
+                            $pdo->prepare('DELETE FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND (teacher_id = ? OR teacher_username = ? OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?)))')->execute([$uId, $uUsername, $uFullName]);
+                            $pdo->prepare('UPDATE student_profiles SET teacher_id = NULL, teacher_username = NULL, teacher_name = NULL WHERE teacher_id = ? OR teacher_username = ? OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?))')->execute([$uId, $uUsername, $uFullName, $uUsername]);
                             $pdo->prepare('UPDATE dtr_records SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')->execute([$uId]);
                             $pdo->prepare('UPDATE files SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')->execute([$uId]);
-                            clearDeletedTeacherFromAcademicRecords($pdo, $row);
-                            deleteNonStudentAccountCascade($pdo, $row);
+
+                            // Clear teacher assignment from academic records (scoped to this teacher / track+section)
+                            $uTrack = trim((string)($row['track'] ?? ''));
+                            $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(teacher_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?))')->execute([$uFullName, $uUsername]);
+                            if (!empty($row['section_assignment'])) {
+                                $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))')
+                                    ->execute([$row['section_assignment'], $uTrack, $uTrack]);
+                            }
                         }
                         if ($uUsername !== '') {
                             try {
@@ -1330,15 +1260,6 @@ try {
             syncCompanyMonitorStudents($pdo, parseCompanyAssignmentList($companyAssignment));
         }
 
-        if ($role !== 'student') {
-            purgeOrphanedDataForNewUser($pdo, $role, [
-                'userId'   => $id,
-                'username' => $username,
-                'email'    => $email,
-                'fullName' => $fullName,
-            ]);
-        }
-
         if ($role === 'student') {
             $lrn = trim($input['lrn'] ?? '');
             if ($lrn === '') {
@@ -1507,14 +1428,7 @@ try {
                     (int)$existingSp['id']
                 ]);
             } else {
-                purgeOrphanedDataForNewUser($pdo, 'student', [
-                    'userId'   => $id,
-                    'username' => $username,
-                    'email'    => $email !== '' ? $email : "{$username}@tshs.edu.ph",
-                    'fullName' => $fullName,
-                    'lrn'      => $lrn,
-                ]);
-
+                
                 $stIns = $pdo->prepare('
                     INSERT INTO student_profiles (
                         user_id, full_name, first_name, middle_name, last_name, suffix, lrn, track, section, school_year, company_assignment, contact_number, email, 
@@ -2284,28 +2198,26 @@ try {
             jsonSuccess(['deleted' => true, 'details' => $cascadeRes]);
         }
 
-        $targetSubRole = strtolower(trim((string)($existing['sub_role'] ?? '')));
-        if (in_array($targetRole, ['teacher', 'adviser', 'teacher_adviser', 'teacher adviser'], true) && $targetSubRole !== 'monitor') {
-            $assignedStudentCount = countTeacherAssignedStudents($pdo, $existing);
-            if ($assignedStudentCount > 0) {
-                $tNameLabel = trim((string)($existing['full_name'] ?? $existing['username'] ?? 'this teacher'));
-                jsonError(
-                    "Cannot delete teacher '{$tNameLabel}': {$assignedStudentCount} student" . ($assignedStudentCount === 1 ? ' is' : 's are') . " still assigned to this adviser. Please reassign all students to another adviser from the Teacher's Student Roster first.",
-                    409,
-                    ['code' => 'TEACHER_HAS_STUDENTS', 'studentCount' => $assignedStudentCount]
-                );
-            }
-        }
-
-        if (in_array($targetRole, ['teacher', 'supervisor', 'adviser', 'monitor'], true)) {
+        if (in_array(strtolower((string)$existing['role']), ['teacher', 'supervisor', 'adviser'])) {
             $pdo->prepare('UPDATE evaluations SET evaluator_id = 1 WHERE evaluator_id = ?')
                 ->execute([$userId]);
+            $pdo->prepare('DELETE FROM student_profiles WHERE (user_id IS NULL OR user_id = 0) AND (teacher_id = ? OR teacher_username = ? OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?)))')
+                ->execute([$userId, $existing['username'] ?? '', $existing['full_name'] ?? '']);
+            $pdo->prepare('UPDATE student_profiles SET teacher_id = NULL, teacher_username = NULL, teacher_name = NULL WHERE teacher_id = ? OR teacher_username = ? OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?))')
+                ->execute([$userId, $existing['username'] ?? '', $existing['full_name'] ?? '', $existing['username'] ?? '']);
             $pdo->prepare('UPDATE dtr_records SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')
                 ->execute([$userId]);
             $pdo->prepare('UPDATE files SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')
                 ->execute([$userId]);
-            clearDeletedTeacherFromAcademicRecords($pdo, $existing);
-            deleteNonStudentAccountCascade($pdo, $existing);
+
+            // Clear teacher assignment from academic records (scoped to this teacher / track+section)
+            $exTrack = trim((string)($existing['track'] ?? ''));
+            $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(teacher_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(teacher_name)) = LOWER(TRIM(?))')
+                ->execute([$existing['full_name'] ?? '', $existing['username'] ?? '']);
+            if (!empty($existing['section_assignment'])) {
+                $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(strand_code), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")))')
+                    ->execute([$existing['section_assignment'], $exTrack, $exTrack]);
+            }
         }
 
         try {

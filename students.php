@@ -4,6 +4,7 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/helpers.php';
 
 setCorsHeaders();
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
@@ -479,7 +480,9 @@ try {
             }
             $teacherSection = $targetTeacherCtx['section'];
             $teacherTrack = $targetTeacherCtx['track'];
-            $isStrictMonitorRole = $targetTeacherCtx['isMonitor'] || in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true);
+            $isStrictMonitorRole = ($targetTeacherCtx['id'] > 0)
+                ? (bool)$targetTeacherCtx['isMonitor']
+                : ($targetTeacherCtx['isMonitor'] || in_array($sessionRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true));
             $requestedScope = strtolower(trim((string)($_GET['scope'] ?? ($_GET['view'] ?? ''))));
 
             if ($isStrictMonitorRole) {
@@ -496,7 +499,7 @@ try {
                 jsonSuccess(attachEvaluationEligibilityToStudentRows($pdo, $rows));
             }
 
-            $sectionMatchSql = '((sp.teacher_id IS NULL OR sp.teacher_id = 0 OR sp.teacher_id = ?) AND (TRIM(COALESCE(sp.teacher_username, \'\')) = \'\' OR LOWER(TRIM(sp.teacher_username)) = LOWER(TRIM(?))) AND ? != \'\' AND LOWER(TRIM(COALESCE(sp.section, \'\'))) = LOWER(TRIM(?)) AND (? = \'\' OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), \'\'), TRIM(sp.track), \'\')), \' \', \'\')) = LOWER(REPLACE(TRIM(?), \' \', \'\')) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, \'\')), \' \', \'\')) = LOWER(REPLACE(TRIM(?), \' \', \'\'))))';
+            $sectionMatchSql = '(? != "" AND LOWER(TRIM(COALESCE(sp.section, ""))) = LOWER(TRIM(?)) AND (? = "" OR LOWER(REPLACE(TRIM(COALESCE(NULLIF(TRIM(sp.strand), ""), TRIM(sp.track), "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", "")) OR LOWER(REPLACE(TRIM(COALESCE(sp.track, "")), " ", "")) = LOWER(REPLACE(TRIM(?), " ", ""))))';
             [$monFallbackSql, $monFallbackParams] = buildStudentMonitorScopeSql('sp', $targetTeacherCtx, $pdo);
 
             $monitoringScopeExtraSql = '';
@@ -510,13 +513,13 @@ try {
             $stmt = $pdo->prepare($enrichedSelect . "
                 WHERE (
                     (sp.teacher_id = ? AND sp.teacher_id > 0) 
-                    OR (sp.teacher_username = ? AND sp.teacher_username != '')
-                    OR (? != '' AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
+                    OR (sp.teacher_username = ? AND sp.teacher_username != \"\")
+                    OR (? != \"\" AND (sp.teacher_name LIKE ? OR sp.teacher_name = ?))
                     OR ({$monFallbackSql})
                     OR {$sectionMatchSql}
                 )
                 {$monitoringScopeExtraSql}
-                AND (sp.full_name != ? OR ? = '')
+                AND (sp.full_name != ? OR ? = \"\")
                 GROUP BY sp.id
                 ORDER BY sp.full_name ASC
             ");
@@ -530,8 +533,6 @@ try {
                 ],
                 $monFallbackParams,
                 [
-                    $teacherId,
-                    $teacherUser,
                     $teacherSection,
                     $teacherSection,
                     $teacherTrack,
@@ -742,7 +743,7 @@ try {
         }
 
         $userId = null;
-        $uCheck = $pdo->prepare('SELECT id, username FROM users WHERE role = "student" AND (email = ? OR full_name = ?) LIMIT 1');
+        $uCheck = $pdo->prepare('SELECT id FROM users WHERE role = "student" AND (email = ? OR full_name = ?) LIMIT 1');
         $uCheck->execute([$email, $fullName]);
         $uRow = $uCheck->fetch();
         if ($uRow) {
@@ -901,14 +902,6 @@ try {
             ]);
         }
 
-        purgeOrphanedDataForNewUser($pdo, 'student', [
-            'userId'   => (int)($userId ?: 0),
-            'username' => trim((string)($input['username'] ?? ($uRow['username'] ?? ''))),
-            'email'    => $email,
-            'fullName' => $fullName,
-            'lrn'      => $lrn,
-        ]);
-
         $stmt = $pdo->prepare('
             INSERT INTO student_profiles (
                 user_id, full_name, first_name, middle_name, last_name, suffix, lrn, track, section, school_year, company_assignment, contact_number, email,
@@ -992,213 +985,6 @@ try {
 
     if ($method === 'PATCH' || $method === 'PUT') {
         $input = getJsonInput();
-
-        // Handle Reassigning Student(s) to Another Teacher Adviser
-        if (!empty($input['action']) && $input['action'] === 'reassign_adviser') {
-            $actor = requireAuth(['admin', 'teacher', 'adviser', 'coordinator']);
-            $actorRole = strtolower(trim((string)($actor['role'] ?? '')));
-            $actorSubRole = strtolower(trim((string)($actor['sub_role'] ?? ($actor['subRole'] ?? ''))));
-            if ($actorRole === 'monitor' || $actorSubRole === 'monitor') {
-                jsonError('Only teacher advisers and administrators can reassign students to another adviser.', 403);
-            }
-
-            $targetAdviserId = (int)($input['targetAdviserId'] ?? ($input['target_adviser_id'] ?? ($input['newTeacherId'] ?? ($input['teacherId'] ?? ($input['teacher_id'] ?? 0)))));
-            $targetAdviserUsername = trim((string)($input['targetAdviserUsername'] ?? ($input['target_adviser_username'] ?? ($input['newTeacherUsername'] ?? ($input['teacherUsername'] ?? '')))));
-
-            if ($targetAdviserId <= 0 && $targetAdviserUsername === '') {
-                jsonError('Please select a target teacher adviser.', 400);
-            }
-
-            $advRow = null;
-            if ($targetAdviserId > 0) {
-                $advStmt = $pdo->prepare("SELECT id, username, full_name, role, sub_role, status, section_assignment, track FROM users WHERE id = ? LIMIT 1");
-                $advStmt->execute([$targetAdviserId]);
-                $advRow = $advStmt->fetch(PDO::FETCH_ASSOC) ?: null;
-            }
-            if (!$advRow && $targetAdviserUsername !== '') {
-                $advStmt = $pdo->prepare("SELECT id, username, full_name, role, sub_role, status, section_assignment, track FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1");
-                $advStmt->execute([$targetAdviserUsername]);
-                $advRow = $advStmt->fetch(PDO::FETCH_ASSOC) ?: null;
-            }
-
-            if (!$advRow) {
-                jsonError('Selected target adviser was not found.', 404);
-            }
-            $advRole = strtolower(trim((string)($advRow['role'] ?? '')));
-            $advSubRole = strtolower(trim((string)($advRow['sub_role'] ?? '')));
-            $advStatus = strtolower(trim((string)($advRow['status'] ?? '')));
-            if ($advStatus !== 'active') {
-                jsonError('Target adviser account must be active.', 400);
-            }
-            if (!in_array($advRole, ['teacher', 'adviser', 'teacher_adviser', 'teacher adviser'], true) || $advSubRole === 'monitor') {
-                jsonError('Target user must be an active Teacher Adviser (not a monitor-only or non-faculty account).', 400);
-            }
-
-            $newTeacherId = (int)$advRow['id'];
-            $newTeacherUsername = trim((string)$advRow['username']);
-            $newTeacherName = trim((string)($advRow['full_name'] ?: $newTeacherUsername));
-            $newTeacherSection = trim((string)($advRow['section_assignment'] ?? ''));
-            $newTeacherTrack = trim((string)($advRow['track'] ?? ''));
-
-            $studentItems = [];
-            if (!empty($input['students']) && is_array($input['students'])) {
-                $studentItems = $input['students'];
-            } else {
-                $studentItems = [[
-                    'id'       => $input['id'] ?? ($input['studentId'] ?? ($input['profileId'] ?? 0)),
-                    'userId'   => $input['userId'] ?? ($input['user_id'] ?? 0),
-                    'fullName' => $input['fullName'] ?? ($input['full_name'] ?? ($input['studentName'] ?? '')),
-                    'lrn'      => $input['lrn'] ?? '',
-                    'username' => $input['username'] ?? '',
-                ]];
-            }
-
-            if (empty($studentItems)) {
-                jsonError('Please select at least one student to reassign.', 400);
-            }
-
-            $reassigned = [];
-            $pdo->beginTransaction();
-            try {
-                foreach ($studentItems as $sItem) {
-                    $sProfileId = (int)($sItem['id'] ?? ($sItem['studentId'] ?? ($sItem['profileId'] ?? 0)));
-                    $sUserId = (int)($sItem['userId'] ?? ($sItem['user_id'] ?? 0));
-                    $sFullName = trim((string)($sItem['fullName'] ?? ($sItem['full_name'] ?? ($sItem['name'] ?? ''))));
-                    $sLrn = trim((string)($sItem['lrn'] ?? ''));
-                    $sUsername = trim((string)($sItem['username'] ?? ''));
-
-                    $spRow = null;
-                    if ($sProfileId > 0) {
-                        $q = $pdo->prepare('SELECT * FROM student_profiles WHERE id = ? LIMIT 1');
-                        $q->execute([$sProfileId]);
-                        $spRow = $q->fetch(PDO::FETCH_ASSOC) ?: null;
-                    }
-                    if (!$spRow && $sUserId > 0) {
-                        $q = $pdo->prepare('SELECT * FROM student_profiles WHERE user_id = ? ORDER BY id DESC LIMIT 1');
-                        $q->execute([$sUserId]);
-                        $spRow = $q->fetch(PDO::FETCH_ASSOC) ?: null;
-                    }
-                    if (!$spRow && $sLrn !== '') {
-                        $q = $pdo->prepare('SELECT * FROM student_profiles WHERE lrn = ? ORDER BY id DESC LIMIT 1');
-                        $q->execute([$sLrn]);
-                        $spRow = $q->fetch(PDO::FETCH_ASSOC) ?: null;
-                    }
-                    if (!$spRow && $sFullName !== '') {
-                        $q = $pdo->prepare('SELECT * FROM student_profiles WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1');
-                        $q->execute([$sFullName]);
-                        $spRow = $q->fetch(PDO::FETCH_ASSOC) ?: null;
-                    }
-                    if (!$spRow) {
-                        continue;
-                    }
-
-                    $spId = (int)$spRow['id'];
-                    $spUserId = (int)($spRow['user_id'] ?? 0);
-                    $spName = trim((string)($spRow['full_name'] ?? $sFullName));
-                    $spLrn = trim((string)($spRow['lrn'] ?? $sLrn));
-
-                    if ($newTeacherSection !== '') {
-                        $pdo->prepare('
-                            UPDATE student_profiles
-                            SET teacher_id = ?, teacher_username = ?, teacher_name = ?, section = ?, updated_at = NOW()
-                            WHERE id = ?
-                        ')->execute([$newTeacherId, $newTeacherUsername, $newTeacherName, $newTeacherSection, $spId]);
-                    } else {
-                        $pdo->prepare('
-                            UPDATE student_profiles
-                            SET teacher_id = ?, teacher_username = ?, teacher_name = ?, updated_at = NOW()
-                            WHERE id = ?
-                        ')->execute([$newTeacherId, $newTeacherUsername, $newTeacherName, $spId]);
-                    }
-
-                    if ($spUserId > 0 && $newTeacherSection !== '') {
-                        try {
-                            $pdo->prepare('UPDATE users SET section_assignment = ? WHERE id = ?')->execute([$newTeacherSection, $spUserId]);
-                        } catch (Throwable $e) {}
-                    }
-
-                    // Keep student's DTR and file submissions aligned with their new adviser
-                    try {
-                        $stuUname = $sUsername;
-                        if ($stuUname === '' && $spUserId > 0) {
-                            $unStmt = $pdo->prepare('SELECT username FROM users WHERE id = ? LIMIT 1');
-                            $unStmt->execute([$spUserId]);
-                            $stuUname = trim((string)($unStmt->fetchColumn() ?: ''));
-                        }
-                        if ($spId > 0 || $stuUname !== '' || $spName !== '') {
-                            $pdo->prepare("
-                                UPDATE dtr_records
-                                SET teacher_id = ?, teacher_username = ?
-                                WHERE (? > 0 AND student_id = ?)
-                                   OR (? != '' AND LOWER(TRIM(COALESCE(username, ''))) = LOWER(TRIM(?)))
-                                   OR (? != '' AND LOWER(TRIM(COALESCE(student_name, ''))) = LOWER(TRIM(?)))
-                            ")->execute([$newTeacherId, $newTeacherUsername, $spId, $spId, $stuUname, $stuUname, $spName, $spName]);
-                            $pdo->prepare("
-                                UPDATE files
-                                SET teacher_id = ?, teacher_username = ?
-                                WHERE (? > 0 AND student_id = ?)
-                                   OR (? > 0 AND user_id = ?)
-                                   OR (? != '' AND LOWER(TRIM(COALESCE(student_name, ''))) = LOWER(TRIM(?)))
-                            ")->execute([$newTeacherId, $newTeacherUsername, $spId, $spId, $spUserId, $spUserId, $spName, $spName]);
-                        }
-                    } catch (Throwable $e) {}
-
-                    try {
-                        if ($spLrn !== '' || $spName !== '') {
-                            $pdo->prepare("
-                                UPDATE student_roster_imports
-                                SET teacher_id = ?
-                                WHERE (? != '' AND lrn = ?) OR (? != '' AND LOWER(TRIM(full_name)) = LOWER(TRIM(?)))
-                            ")->execute([$newTeacherId, $spLrn, $spLrn, $spName, $spName]);
-                        }
-                    } catch (Throwable $e) {}
-
-                    $reassigned[] = [
-                        'id' => $spId,
-                        'fullName' => $spName,
-                        'lrn' => $spLrn,
-                        'newTeacherId' => $newTeacherId,
-                        'newTeacherUsername' => $newTeacherUsername,
-                        'newTeacherName' => $newTeacherName,
-                        'section' => $newTeacherSection !== '' ? $newTeacherSection : ($spRow['section'] ?? '')
-                    ];
-                }
-                $pdo->commit();
-            } catch (Throwable $e) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-                throw $e;
-            }
-
-            if (empty($reassigned)) {
-                jsonError('No matching student records were found to reassign.', 404);
-            }
-
-            $namesList = implode(', ', array_slice(array_column($reassigned, 'fullName'), 0, 10));
-            logAudit(
-                $pdo,
-                $actor['username'] ?? 'teacher',
-                $actor['userId'] ?? ($actor['id'] ?? null),
-                'Reassigned Student Adviser',
-                'student',
-                null,
-                'success',
-                count($reassigned) . " student(s) reassigned to {$newTeacherName} (@{$newTeacherUsername}): {$namesList}"
-            );
-
-            jsonSuccess([
-                'reassignedCount' => count($reassigned),
-                'targetAdviser' => [
-                    'id' => $newTeacherId,
-                    'username' => $newTeacherUsername,
-                    'fullName' => $newTeacherName,
-                    'section' => $newTeacherSection,
-                    'track' => $newTeacherTrack
-                ],
-                'students' => $reassigned
-            ]);
-        }
 
         // Handle Bulk Student Deployment
         if (!empty($input['action']) && $input['action'] === 'bulk_deploy') {

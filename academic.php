@@ -5,7 +5,7 @@ require_once __DIR__ . '/helpers.php';
 
 setCorsHeaders();
 
-if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
     exit;
 }
@@ -33,7 +33,6 @@ function validateExplicitSectionTeacherName(PDO $pdo, string $strandCode, string
     $vStmt = $pdo->prepare(
         "SELECT full_name, COALESCE(track, '') AS track FROM users
          WHERE role IN ('teacher', 'adviser')
-           AND LOWER(TRIM(COALESCE(sub_role, ''))) != 'monitor'
            AND (LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(username)) = LOWER(TRIM(?)))
            AND status = 'active'
          LIMIT 1"
@@ -128,11 +127,6 @@ try {
             $teacherName = resolveSectionTeacherName($pdo, $recStrandCode, $secName, $rawTeacher);
             if ($rawTeacher !== '' && $teacherName === '') {
                 $teacherName = '';
-                if (!empty($rec['id'])) {
-                    try {
-                        $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE id = ?')->execute([(int)$rec['id']]);
-                    } catch (Throwable $e) {}
-                }
             }
 
             // Query students strictly from database (active student accounts matching this strand + section)
@@ -231,11 +225,6 @@ try {
 
             $rawTeacher = trim($row['teacher_name'] ?? '');
             $teacherName = resolveSectionTeacherName($pdo, $rowStrand, (string)($row['section_name'] ?? ''), $rawTeacher);
-            if ($rawTeacher !== '' && $teacherName === '') {
-                try {
-                    $pdo->prepare('UPDATE academic_records SET teacher_name = NULL WHERE id = ?')->execute([(int)$row['id']]);
-                } catch (Throwable $e) {}
-            }
 
             jsonSuccess([
                 'id' => (int)$row['id'],
@@ -278,16 +267,13 @@ try {
         }
         $rows = array_values($uniqueRowsMap);
 
-        // Clean up any orphaned student profiles whose user account was deleted from users
+        // Clean up only profiles whose linked portal account was deleted from users.
+        // Profiles with no account yet (e.g. Excel-imported / manually added roster students, user_id NULL/0) must be kept.
         try {
             $pdo->exec("
                 DELETE sp FROM student_profiles sp
-                LEFT JOIN users u ON (u.id = sp.user_id OR (u.role = 'student' AND (
-                    (sp.email IS NOT NULL AND sp.email != '' AND LOWER(TRIM(sp.email)) = LOWER(TRIM(u.email)))
-                    OR LOWER(TRIM(sp.full_name)) = LOWER(TRIM(u.full_name))
-                    OR (sp.lrn IS NOT NULL AND sp.lrn != '' AND sp.lrn = u.username)
-                )))
-                WHERE u.id IS NULL OR u.role != 'student' OR u.status != 'active'
+                WHERE sp.user_id IS NOT NULL AND sp.user_id > 0
+                  AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = sp.user_id)
             ");
         } catch (Throwable $e) {}
 
@@ -329,7 +315,7 @@ try {
         $activeTeacherNames = [];
         $activeTeacherTracks = [];
         try {
-            $tRows = $pdo->query("SELECT TRIM(COALESCE(track, '')) as trk, full_name, username FROM users WHERE role IN ('teacher', 'adviser') AND LOWER(TRIM(COALESCE(sub_role, ''))) != 'monitor' AND status = 'active'")->fetchAll(PDO::FETCH_ASSOC);
+            $tRows = $pdo->query("SELECT TRIM(COALESCE(track, '')) as trk, full_name, username FROM users WHERE role IN ('teacher', 'adviser') AND status = 'active'")->fetchAll(PDO::FETCH_ASSOC);
             foreach ($tRows as $tr) {
                 $tTrkKey = normalizeAcademicStrandKey((string)($tr['trk'] ?? ''));
                 if (!empty($tr['full_name'])) {
