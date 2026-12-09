@@ -337,7 +337,7 @@ try {
                 
                 
                 case 'document_compliance': {
-                    // Use the canonical 8 mandatory pre-immersion requirements matching student/teacher compliance UI
+                    // Use the canonical 7 mandatory pre-immersion requirements matching student/teacher compliance UI
                     $docTypes = [
                         'Application Letter',
                         'Resume',
@@ -345,8 +345,7 @@ try {
                         'Police Clearance',
                         "Mayor's Clearance",
                         'Medical Certificate',
-                        'Parent Consent',
-                        'Industry Assignment'
+                        'Parent Consent'
                     ];
 
                     $normDocKey = static function (?string $raw): string {
@@ -422,8 +421,7 @@ try {
                                 $fNorm = $normDocKey($f['document_name'] ?? ($f['category'] ?? ''));
                                 $isMatch = ($fNorm === $dNorm)
                                     || ($dNorm === 'mayorsclearance' && str_contains($fNorm, 'mayor'))
-                                    || ($dNorm === 'parentconsent' && str_contains($fNorm, 'parent'))
-                                    || ($dNorm === 'industryassignment' && (str_contains($fNorm, 'industry') || str_contains($fNorm, 'assignment')));
+                                    || ($dNorm === 'parentconsent' && str_contains($fNorm, 'parent'));
                                 if ($isMatch) {
                                     $rawStatus = strtolower(trim((string)($f['status'] ?? 'pending')));
                                     if ($rawStatus === '' || $rawStatus === 'uploaded') {

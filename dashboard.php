@@ -128,7 +128,7 @@ try {
         if ($attendanceTrackingPct === 0 && $loggedRecentDtrs > 0) $attendanceTrackingPct = 100;
 
         $reqDocTypesCount = (int)$pdo->query("SELECT COUNT(*) FROM document_types WHERE status = 'active'")->fetchColumn();
-        if ($reqDocTypesCount === 0) $reqDocTypesCount = 8;
+        if ($reqDocTypesCount === 0) $reqDocTypesCount = 7;
         $approvedDocsCount = (int)$pdo->query("SELECT COUNT(DISTINCT user_id, category) FROM files WHERE status = 'approved'")->fetchColumn();
         $totalRequiredDocs = $totalStudents * $reqDocTypesCount;
         $docCompletionPct = min(100, max(0, round(($approvedDocsCount / max(1, $totalRequiredDocs)) * 100)));

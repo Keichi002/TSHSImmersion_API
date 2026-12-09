@@ -1076,8 +1076,7 @@ try {
             // 1. All required documents submitted and approved
             $requiredDocs = [
                 'application-letter', 'resume', 'barangay-clearance', 'police-clearance',
-                'mayors-clearance', 'medical-certificate', 'parent-consent',
-                'industry-assignment'
+                'mayors-clearance', 'medical-certificate', 'parent-consent'
             ];
             $fStmt = $pdo->prepare("SELECT document_name, status FROM files WHERE student_id = ? OR user_id = ? OR user_id = ?");
             $fStmt->execute([$studentId, $student['username'] ?? '', $student['email'] ?? '']);

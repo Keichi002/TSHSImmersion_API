@@ -546,8 +546,7 @@ function checkStudentRequirementCompliance(PDO $pdo, string $username, string $s
         'Police Clearance',
         "Mayor's Clearance",
         'Medical Certificate',
-        'Parent Consent',
-        'Industry Assignment'
+        'Parent Consent'
     ];
 
     $keys = [];
@@ -2547,7 +2546,6 @@ function attachEvaluationEligibilityToStudentRows(PDO $pdo, array $rows): array
         'mayors clearance'     => "Mayor's Clearance",
         'medical certificate'  => 'Medical Certificate',
         'parent consent'       => 'Parent Consent',
-        'industry assignment'  => 'Industry Assignment',
     ];
 
     $spIds = [];

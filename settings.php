@@ -54,11 +54,26 @@ try {
         $row  = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if (!$row) {
-            $defaultDocs = 'Application Letter, Resume, Barangay Clearance, Police Clearance, Mayor\'s Clearance, Medical Certificate, Parent Consent, Industry Assignment';
+            $defaultDocs = 'Application Letter, Resume, Barangay Clearance, Police Clearance, Mayor\'s Clearance, Medical Certificate, Parent Consent';
             $ins = $pdo->prepare('INSERT INTO system_settings (academic_year, current_semester, required_hours, required_documents, notifications_enabled, core_system_version, system_state, shift_start_time, shift_end_time, grace_period_minutes, late_threshold_minutes, workdays) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
             $ins->execute(['2026-2027', '1st Semester', 80, $defaultDocs, 1, '2.5.0', 'Operational', '08:00:00', '17:00:00', 5, 15, 'Mon,Tue,Wed,Thu,Fri']);
             $stmt = $pdo->query('SELECT * FROM system_settings ORDER BY id ASC LIMIT 1');
             $row  = $stmt->fetch(PDO::FETCH_ASSOC);
+        }
+
+        if (!empty($row['required_documents']) && stripos((string)$row['required_documents'], 'industry assignment') !== false) {
+            $cleanedDocs = array_values(array_filter(
+                array_map('trim', explode(',', (string)$row['required_documents'])),
+                static fn($item) => $item !== '' && strtolower($item) !== 'industry assignment'
+            ));
+            $cleanedDocsStr = implode(', ', $cleanedDocs);
+            $row['required_documents'] = $cleanedDocsStr;
+            if (!empty($row['id'])) {
+                try {
+                    $pdo->prepare('UPDATE system_settings SET required_documents = ? WHERE id = ?')
+                        ->execute([$cleanedDocsStr, (int)$row['id']]);
+                } catch (Throwable $e) {}
+            }
         }
 
         jsonSuccess([
