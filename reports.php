@@ -859,8 +859,8 @@ try {
             $roleStmt = $pdo->prepare('SELECT role FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
             $roleStmt->execute([$adviserUser]);
             $actualRole = strtolower(trim((string)($roleStmt->fetchColumn() ?: 'teacher')));
-            createNotification($pdo, $adviserUser, $actualRole ?: 'teacher', 'report_submitted', 'New Accomplishment Report',
-                "{$studentName} submitted an accomplishment report for {$date}.", $id);
+            createNotification($pdo, $adviserUser, $actualRole ?: 'teacher', 'report_submitted', 'New Daily Learning Journal',
+                "{$studentName} submitted a Daily Learning Journal for {$date}.", $id);
         }
 
         // Notify assigned host company supervisor(s) for daily journal endorsement
@@ -879,8 +879,8 @@ try {
                 }
             }
             foreach ($supUsersMap as $supUser) {
-                createNotification($pdo, $supUser, 'supervisor', 'report_submitted', 'Intern Accomplishment Report',
-                    "Intern {$studentName} submitted daily accomplishment journal for {$date}.", $id);
+                createNotification($pdo, $supUser, 'supervisor', 'report_submitted', 'Intern Daily Learning Journal',
+                    "Intern {$studentName} submitted a Daily Learning Journal entry for {$date}.", $id);
             }
         } catch (Throwable $e) {}
 
@@ -893,67 +893,34 @@ try {
         $input = getJsonInput();
         $id    = isset($input['id']) ? (int)$input['id'] : (isset($_GET['id']) ? (int)$_GET['id'] : 0);
         $supervisorRemarks = trim($input['supervisorRemarks'] ?? '');
-        $teacherRemarks    = trim($input['teacherRemarks'] ?? '');
-        $status            = trim($input['status'] ?? '');
 
         if ($id <= 0) jsonError('Invalid Journal ID.');
 
-        $sessionUser  = requireAuth(['student', 'teacher', 'supervisor', 'admin']);
-        $callerRole   = strtolower($sessionUser['role'] ?? 'guest');
-        
-        // Students cannot approve/return or set official teacher/supervisor remarks
-        if ($callerRole === 'student') {
-            $status = '';
-            $teacherRemarks = '';
-            $supervisorRemarks = '';
-            // Verify student owns this journal
-            $chk = $pdo->prepare('SELECT username FROM accomplishment_journals WHERE id = ?');
-            $chk->execute([$id]);
-            $owner = $chk->fetchColumn();
-            if ($owner !== $sessionUser['username']) {
-                jsonError('Forbidden: Cannot edit another student\'s journal.', 403);
-            }
+        $sessionUser = requireAuth(['student', 'teacher', 'supervisor', 'admin']);
+        $callerRole  = strtolower($sessionUser['role'] ?? 'guest');
+        if ($callerRole !== 'supervisor') {
+            jsonError('Forbidden: Only the supervisor can add remarks to a Daily Learning Journal.', 403);
         }
 
-        $updates = []; $params = [];
-        if ($supervisorRemarks !== '') { $updates[] = 'supervisor_remarks = ?'; $params[] = $supervisorRemarks; }
-        if ($teacherRemarks !== '')    { $updates[] = 'teacher_remarks = ?';    $params[] = $teacherRemarks; }
-        if ($status !== '')            { $updates[] = 'status = ?';             $params[] = $status; }
+        if ($supervisorRemarks === '') {
+            jsonError('Please enter a supervisor remark.');
+        }
 
-        if (empty($updates)) jsonError('No fields to update.');
+        $pdo->prepare('UPDATE accomplishment_journals SET supervisor_remarks = ? WHERE id = ?')
+            ->execute([$supervisorRemarks, $id]);
 
-        $params[] = $id;
-        $pdo->prepare('UPDATE accomplishment_journals SET ' . implode(', ', $updates) . ' WHERE id = ?')->execute($params);
-
-        $actor = actorFromRequest($input);
-        logAudit($pdo, $sessionUser['username'], $sessionUser['id'] ?? null, 'Updated Journal Remarks & Status', 'journal', $id);
+        logAudit($pdo, $sessionUser['username'], $sessionUser['id'] ?? null, 'Updated Supervisor Journal Remark', 'journal', $id);
 
         $jStmt = $pdo->prepare('SELECT username, student_name, journal_date FROM accomplishment_journals WHERE id = ?');
         $jStmt->execute([$id]);
         $jRow = $jStmt->fetch(PDO::FETCH_ASSOC);
         if ($jRow && !empty($jRow['username'])) {
-            $remarks = $teacherRemarks ?: ($supervisorRemarks ?: '');
-            $title   = ($status === 'approved') ? 'Report Approved' : 'Report Reviewed';
-            $msg     = "Your accomplishment report for {$jRow['journal_date']} was reviewed" .
-                       ($status ? " (Status: {$status})" : '') .
-                       ($remarks ? ". Remarks: {$remarks}" : '.');
+            $title = 'Supervisor Remark Added';
+            $msg   = "Your supervisor added a remark on your Daily Learning Journal for {$jRow['journal_date']}: {$supervisorRemarks}";
             createNotification($pdo, $jRow['username'], 'student', 'report_reviewed', $title, $msg, $id);
         }
 
-        if ($status !== '' && $jRow) {
-            $dayStmt = $pdo->prepare('SELECT day_number FROM accomplishment_journals WHERE id = ?');
-            $dayStmt->execute([$id]);
-            $dayNum = (int)$dayStmt->fetchColumn();
-            if ($dayNum >= 1 && $dayNum <= 10) {
-                $actNum = 10 + $dayNum;
-                try {
-                    $pdo->prepare('UPDATE portfolio_activities SET status = ?, teacher_remarks = ?, updated_at = NOW() WHERE (username = ? OR student_name = ?) AND activity_number = ?')
-                        ->execute([$status, $teacherRemarks, $jRow['username'], $jRow['student_name'], $actNum]);
-                } catch (Throwable $pe) {}
-            }
-        }
-
-        jsonSuccess(['updated' => true, 'id' => $id]);
+        jsonSuccess(['updated' => true, 'id' => $id, 'supervisorRemarks' => $supervisorRemarks]);
     }
 
     
