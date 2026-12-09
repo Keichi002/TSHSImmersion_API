@@ -4,6 +4,8 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/helpers.php';
 
 setCorsHeaders();
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
