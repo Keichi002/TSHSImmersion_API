@@ -6,6 +6,8 @@ require_once __DIR__ . '/lib/SimpleXlsxReader.php';
 require_once __DIR__ . '/lib/RosterImportParser.php';
 
 setCorsHeaders();
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
@@ -469,6 +471,8 @@ try {
 
     jsonSuccess([
         'sheetName' => $selectedSheetName,
+        'teacherId' => $teacherId,
+        'teacherUsername' => $teacherUsername,
         'totalProcessed' => $totalProcessed,
         'added' => $addedCount,
         'updated' => $updatedCount,
