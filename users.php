@@ -1570,7 +1570,7 @@ try {
         $reqActorRole = strtolower(trim((string)($_SERVER['HTTP_X_ACTOR_ROLE'] ?? ($input['actorRole'] ?? ($input['actor_role'] ?? ($_GET['actorRole'] ?? ($_GET['actor_role'] ?? '')))))));
         if ($reqActorUser !== '' && strtolower($reqActorUser) !== 'guest') {
             try {
-                $stmtAct = $pdo->prepare('SELECT id, username, role, status FROM users WHERE username = ? AND status = "active" LIMIT 1');
+                $stmtAct = $pdo->prepare("SELECT id, username, role, status FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) AND LOWER(TRIM(COALESCE(status, ''))) = 'active' LIMIT 1");
                 $stmtAct->execute([$reqActorUser]);
                 $actRow = $stmtAct->fetch(PDO::FETCH_ASSOC);
                 if ($actRow) {
@@ -1670,6 +1670,56 @@ try {
                 'success',
                 "Status changed to {$rawStatusInput}"
             );
+
+            $freshStmt = $pdo->prepare('SELECT * FROM users WHERE id = ?');
+            $freshStmt->execute([$id]);
+            jsonSuccess(mapUserRow($freshStmt->fetch()));
+        }
+
+        // Fast-path for password-only resets/changes (bypasses unrelated full-profile validations)
+        $nonPasswordMetaKeys = array_diff(
+            array_keys($input),
+            ['password', 'currentPassword', 'id', 'username', 'actorUsername', 'actor_username', 'actorRole', 'actor_role', 'actorId', 'actor_id', 'sendCredentials', 'send_credentials']
+        );
+        if (array_key_exists('password', $input) && count($nonPasswordMetaKeys) === 0) {
+            $newPasswordOnly = trim((string)($input['password'] ?? ''));
+            if ($newPasswordOnly === '') {
+                jsonError('New password is required.', 422);
+            }
+            $pwErrOnly = validateComplexPassword($newPasswordOnly);
+            if ($pwErrOnly !== null) {
+                jsonError($pwErrOnly, 422);
+            }
+
+            $rawCurPwOnly = (string)($input['currentPassword'] ?? '');
+            $curPwOnly = trim($rawCurPwOnly);
+            if ($curPwOnly !== '') {
+                $hasAnyStoredPwOnly = trim((string)($existing[$pwCol] ?? '')) !== ''
+                    || trim((string)($existing['password_hash'] ?? '')) !== ''
+                    || trim((string)($existing['pin_hash'] ?? '')) !== ''
+                    || trim((string)($existing['password'] ?? '')) !== '';
+                if ($hasAnyStoredPwOnly) {
+                    $curCheckOnly = verifyUserPasswordAgainstRow($existing, $rawCurPwOnly, $pwCol);
+                    if (empty($curCheckOnly['valid'])) {
+                        jsonError('Current password is incorrect.', 400);
+                    }
+                }
+            }
+
+            persistUserPasswordHash($pdo, $id, password_hash($newPasswordOnly, PASSWORD_DEFAULT));
+
+            try {
+                logAudit(
+                    $pdo,
+                    $actor['username'],
+                    $actor['userId'],
+                    'Reset Password - ' . ($existing['full_name'] ?: $existing['username']),
+                    'user',
+                    $id,
+                    'success',
+                    'Password updated'
+                );
+            } catch (Throwable $e) {}
 
             $freshStmt = $pdo->prepare('SELECT * FROM users WHERE id = ?');
             $freshStmt->execute([$id]);
