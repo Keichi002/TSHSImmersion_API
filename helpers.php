@@ -1928,36 +1928,173 @@ function validateComplexPassword(string $password): ?string
 }
 
 /**
- * Resolve the password hash column in the `users` table, migrating legacy
+ * Resolve all active password hash columns in `users`, migrating legacy `pin_hash`
+ * to `password_hash` when possible and ensuring VARCHAR(255) width so bcrypt/argon2
+ * hashes are never silently truncated.
+ */
+function resolveUserPasswordColumns(PDO $pdo, bool $forceRefresh = false): array
+{
+    static $cachedCols = null;
+    if ($cachedCols !== null && !$forceRefresh) {
+        return $cachedCols;
+    }
+
+    $found = [];
+    try {
+        $colRows = $pdo->query('SHOW COLUMNS FROM users')->fetchAll(PDO::FETCH_ASSOC);
+        $colTypes = [];
+        foreach ($colRows as $colRow) {
+            $fieldName = (string) ($colRow['Field'] ?? '');
+            if ($fieldName !== '') {
+                $colTypes[$fieldName] = strtolower((string) ($colRow['Type'] ?? ''));
+            }
+        }
+
+        $hasPwHash = array_key_exists('password_hash', $colTypes);
+        $hasPinHash = array_key_exists('pin_hash', $colTypes);
+
+        if (!$hasPwHash && $hasPinHash) {
+            try {
+                $pdo->exec('ALTER TABLE users CHANGE COLUMN pin_hash password_hash VARCHAR(255) NOT NULL');
+                $hasPwHash = true;
+                $hasPinHash = false;
+                $colTypes['password_hash'] = 'varchar(255)';
+            } catch (Throwable $e) {}
+        }
+
+        if ($hasPwHash) {
+            $typeStr = $colTypes['password_hash'] ?? '';
+            if (preg_match('/^(?:var)?char\((\d+)\)/i', $typeStr, $m) && (int) $m[1] < 255) {
+                try {
+                    $pdo->exec('ALTER TABLE users MODIFY COLUMN password_hash VARCHAR(255) NOT NULL');
+                } catch (Throwable $e) {}
+            }
+            $found[] = 'password_hash';
+        }
+        if ($hasPinHash) {
+            $typeStr = $colTypes['pin_hash'] ?? '';
+            if (preg_match('/^(?:var)?char\((\d+)\)/i', $typeStr, $m) && (int) $m[1] < 255) {
+                try {
+                    $pdo->exec('ALTER TABLE users MODIFY COLUMN pin_hash VARCHAR(255) NOT NULL');
+                } catch (Throwable $e) {}
+            }
+            $found[] = 'pin_hash';
+        }
+    } catch (Throwable $e) {}
+
+    if (empty($found)) {
+        $found = ['password_hash'];
+    }
+
+    $cachedCols = $found;
+    return $cachedCols;
+}
+
+/**
+ * Resolve the primary password hash column in the `users` table, migrating legacy
  * `pin_hash` to `password_hash` when possible so both fresh and existing DBs work.
  */
 function resolveUserPasswordColumn(PDO $pdo): string
 {
-    static $cachedCol = null;
-    if ($cachedCol !== null) {
-        return $cachedCol;
-    }
+    $cols = resolveUserPasswordColumns($pdo);
+    return $cols[0] ?? 'password_hash';
+}
 
-    try {
-        $cols = $pdo->query('SHOW COLUMNS FROM users')->fetchAll(PDO::FETCH_COLUMN);
-        if (in_array('password_hash', $cols, true)) {
-            $cachedCol = 'password_hash';
-            return $cachedCol;
+/**
+ * Persist a password hash across all existing password hash columns (`password_hash`
+ * and legacy `pin_hash` if both exist) so columns can never drift out of sync.
+ */
+function persistUserPasswordHash(PDO $pdo, int $userId, string $newHash): void
+{
+    if ($userId <= 0 || $newHash === '') {
+        return;
+    }
+    $pwCols = resolveUserPasswordColumns($pdo);
+    $setClauses = [];
+    $params = [];
+    foreach ($pwCols as $col) {
+        if (!in_array($col, ['password_hash', 'pin_hash'], true)) {
+            continue;
         }
-        if (in_array('pin_hash', $cols, true)) {
-            try {
-                $pdo->exec('ALTER TABLE users CHANGE COLUMN pin_hash password_hash VARCHAR(255) NOT NULL');
-                $cachedCol = 'password_hash';
-                return $cachedCol;
-            } catch (Throwable $e) {
-                $cachedCol = 'pin_hash';
-                return $cachedCol;
+        $setClauses[] = "{$col} = ?";
+        $params[] = $newHash;
+    }
+    if (empty($setClauses)) {
+        $setClauses[] = 'password_hash = ?';
+        $params[] = $newHash;
+    }
+    $params[] = $userId;
+    $pdo->prepare('UPDATE users SET ' . implode(', ', $setClauses) . ' WHERE id = ?')->execute($params);
+}
+
+/**
+ * Verify a candidate password against a `users` row across `password_hash`, `pin_hash`,
+ * and any legacy `password` column. Modern bcrypt/argon2 hashes are strictly verified
+ * via `password_verify`. Legacy/manually inserted plaintext, MD5, or SHA-256 values are
+ * verified in constant time and flagged for immediate automatic rehash upgrade.
+ */
+function verifyUserPasswordAgainstRow(array $row, string $rawPassword, string $pwCol = 'password_hash'): array
+{
+    $hashCandidates = array_values(array_unique(array_filter([
+        trim((string) ($row[$pwCol] ?? '')),
+        trim((string) ($row['password_hash'] ?? '')),
+        trim((string) ($row['pin_hash'] ?? '')),
+        trim((string) ($row['password'] ?? '')),
+    ], static fn($h) => $h !== '')));
+
+    $trimmed = trim($rawPassword);
+    $cleaned = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $trimmed);
+    $cleaned = is_string($cleaned) ? $cleaned : $trimmed;
+    $variants = array_values(array_unique(array_filter([
+        $trimmed,
+        $rawPassword,
+        $cleaned,
+    ], static fn($v) => $v !== '')));
+
+    foreach ($hashCandidates as $cand) {
+        $info = password_get_info($cand);
+        $isModernHash = !empty($info['algo']);
+
+        if ($isModernHash) {
+            foreach ($variants as $variant) {
+                if (password_verify($variant, $cand)) {
+                    return [
+                        'valid'        => true,
+                        'matchedHash'  => $cand,
+                        'needsRehash'  => password_needs_rehash($cand, PASSWORD_DEFAULT),
+                        'matchedPlain' => $variant,
+                    ];
+                }
+            }
+            continue;
+        }
+
+        // Non-password_hash stored value (e.g. legacy seed or manual phpMyAdmin plaintext/MD5/SHA-256)
+        foreach ($variants as $variant) {
+            $legacyMatch = hash_equals($cand, $variant);
+            if (!$legacyMatch && strlen($cand) === 32 && ctype_xdigit($cand)) {
+                $legacyMatch = hash_equals(strtolower($cand), md5($variant));
+            }
+            if (!$legacyMatch && strlen($cand) === 64 && ctype_xdigit($cand)) {
+                $legacyMatch = hash_equals(strtolower($cand), hash('sha256', $variant));
+            }
+            if ($legacyMatch) {
+                return [
+                    'valid'        => true,
+                    'matchedHash'  => $cand,
+                    'needsRehash'  => true,
+                    'matchedPlain' => $variant,
+                ];
             }
         }
-    } catch (Throwable $e) {}
+    }
 
-    $cachedCol = 'password_hash';
-    return $cachedCol;
+    return [
+        'valid'        => false,
+        'matchedHash'  => '',
+        'needsRehash'  => false,
+        'matchedPlain' => '',
+    ];
 }
 
 /**

@@ -200,7 +200,8 @@ function dispatchCredentialsEmailAsync(array $jobs): bool
 
 try {
     $pdo = getConnection();
-    $pwCol = resolveUserPasswordColumn($pdo);
+    $pwCols = resolveUserPasswordColumns($pdo);
+    $pwCol = $pwCols[0] ?? 'password_hash';
     try { $pdo->exec("ALTER TABLE users MODIFY COLUMN role ENUM('admin','teacher','student','supervisor','monitor','adviser') NOT NULL DEFAULT 'student'"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE users ADD COLUMN sub_role VARCHAR(50) NULL"); } catch (Throwable $e) {}
     try { $pdo->exec("ALTER TABLE users ADD COLUMN section_assignment VARCHAR(100) NULL"); } catch (Throwable $e) {}
@@ -429,8 +430,7 @@ try {
             }
             $newPasswordHash = password_hash($newPassword, PASSWORD_DEFAULT);
 
-            $upd = $pdo->prepare("UPDATE users SET {$pwCol} = ? WHERE id = ?");
-            $upd->execute([$newPasswordHash, (int)$userRow['id']]);
+            persistUserPasswordHash($pdo, (int)$userRow['id'], $newPasswordHash);
 
             $senderName = $actor['fullName'] ?? ($actor['full_name'] ?? ($actor['username'] ?? 'Work Immersion Coordinator'));
             if ($userRow['role'] === 'student') {
@@ -506,8 +506,6 @@ try {
             $failedCount = 0;
             $details = [];
 
-            $updPwStmt = $pdo->prepare("UPDATE users SET {$pwCol} = ? WHERE id = ?");
-
             foreach ($activeUsers as $u) {
                 $uEmail = trim($u['email'] ?? '');
                 if (!filter_var($uEmail, FILTER_VALIDATE_EMAIL)) {
@@ -517,7 +515,7 @@ try {
                 }
 
                 $newPassword = generateComplexPassword();
-                $updPwStmt->execute([password_hash($newPassword, PASSWORD_DEFAULT), (int)$u['id']]);
+                persistUserPasswordHash($pdo, (int)$u['id'], password_hash($newPassword, PASSWORD_DEFAULT));
 
                 $uSender = $senderName;
                 if ($u['role'] === 'student') {
@@ -940,11 +938,15 @@ try {
                 try {
                     ensureStudentProfileNameColumns($pdo);
                     $nameParts = resolvePersonNameParts($cand, is_array($st) ? $st : []);
+                    $genHash = password_hash($genPassword, PASSWORD_DEFAULT);
+                    $pwColListSql = implode(', ', $pwCols);
+                    $pwPlaceholdersSql = implode(', ', array_fill(0, count($pwCols), '?'));
+                    $pwHashParams = array_fill(0, count($pwCols), $genHash);
                     $uIns = $pdo->prepare("
-                        INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, company_assignment, track, {$pwCol}, status)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, \"student\", ?, ?, ?, \"active\")
+                        INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, company_assignment, track, {$pwColListSql}, status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'student', ?, ?, {$pwPlaceholdersSql}, 'active')
                     ");
-                    $uIns->execute([
+                    $uIns->execute(array_merge([
                         $fullName,
                         $nameParts['firstName'] !== '' ? $nameParts['firstName'] : null,
                         $nameParts['middleName'] !== '' ? $nameParts['middleName'] : null,
@@ -955,8 +957,7 @@ try {
                         $cand['contactNumber'] !== '' ? $cand['contactNumber'] : null,
                         $cand['companyAssignment'] !== '' ? $cand['companyAssignment'] : null,
                         $cand['track'] !== '' ? $cand['track'] : null,
-                        password_hash($genPassword, PASSWORD_DEFAULT)
-                    ]);
+                    ], $pwHashParams));
                     $newUserId = (int)$pdo->lastInsertId();
 
                     $finalLrn = $cand['lrn'];
@@ -1215,11 +1216,15 @@ try {
             }
         }
         $subRole = ($role === 'monitor' || !empty($input['subRole']) || !empty($input['sub_role'])) ? 'monitor' : null;
+        $newPwHash = password_hash($password, PASSWORD_DEFAULT);
+        $pwColListSql = implode(', ', $pwCols);
+        $pwPlaceholdersSql = implode(', ', array_fill(0, count($pwCols), '?'));
+        $pwHashParams = array_fill(0, count($pwCols), $newPwHash);
         $stmt = $pdo->prepare(
-            "INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, sub_role, company_assignment, section_assignment, track, {$pwCol}, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO users (full_name, first_name, middle_name, last_name, suffix, username, email, contact_number, role, sub_role, company_assignment, section_assignment, track, {$pwColListSql}, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {$pwPlaceholdersSql}, ?)"
         );
-        $stmt->execute([
+        $stmt->execute(array_merge([
             $fullName,
             $firstName !== '' ? $firstName : null,
             $middleName !== '' ? $middleName : null,
@@ -1233,9 +1238,9 @@ try {
             $companyAssignment !== '' ? $companyAssignment : null,
             $sectionAssignment !== '' ? $sectionAssignment : null,
             $track !== '' ? $track : null,
-            password_hash($password, PASSWORD_DEFAULT),
+        ], $pwHashParams, [
             $status,
-        ]);
+        ]));
 
         $id = (int) $pdo->lastInsertId();
 
@@ -1728,20 +1733,13 @@ try {
         $rawCurrentPassword = (string)($input['currentPassword'] ?? '');
         $currentPassword = trim($rawCurrentPassword);
         if ($currentPassword !== '') {
-            $hashCandidates = array_values(array_unique(array_filter([
-                trim((string)($existing[$pwCol] ?? '')),
-                trim((string)($existing['password_hash'] ?? '')),
-                trim((string)($existing['pin_hash'] ?? '')),
-            ], fn($h) => $h !== '')));
-            if (!empty($hashCandidates)) {
-                $curOk = false;
-                foreach ($hashCandidates as $cand) {
-                    if (password_verify($currentPassword, $cand) || ($rawCurrentPassword !== $currentPassword && password_verify($rawCurrentPassword, $cand))) {
-                        $curOk = true;
-                        break;
-                    }
-                }
-                if (!$curOk) {
+            $hasAnyStoredPw = trim((string)($existing[$pwCol] ?? '')) !== ''
+                || trim((string)($existing['password_hash'] ?? '')) !== ''
+                || trim((string)($existing['pin_hash'] ?? '')) !== ''
+                || trim((string)($existing['password'] ?? '')) !== '';
+            if ($hasAnyStoredPw) {
+                $curCheck = verifyUserPasswordAgainstRow($existing, $rawCurrentPassword, $pwCol);
+                if (empty($curCheck['valid'])) {
                     jsonError('Current password is incorrect.', 400);
                 }
             }
@@ -2026,7 +2024,7 @@ try {
             if (!empty($targetEmail) && filter_var($targetEmail, FILTER_VALIDATE_EMAIL)) {
                 $passwordToSend = $password !== '' ? $password : generateComplexPassword();
                 if ($password === '') {
-                    $pdo->prepare("UPDATE users SET {$pwCol} = ? WHERE id = ?")->execute([password_hash($passwordToSend, PASSWORD_DEFAULT), $id]);
+                    persistUserPasswordHash($pdo, $id, password_hash($passwordToSend, PASSWORD_DEFAULT));
                 }
                 $senderName = $actor['fullName'] ?? ($actor['full_name'] ?? ($actor['username'] ?? 'Work Immersion Coordinator'));
                 if ($role === 'student' || ($existing['role'] ?? '') === 'student') {

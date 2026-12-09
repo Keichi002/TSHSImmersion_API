@@ -226,6 +226,7 @@ function ensureSchemaColumns(PDO $pdo): void
             "ALTER TABLE student_assignments ADD COLUMN supervisor_name VARCHAR(255) NULL AFTER supervisor_username",
             "ALTER TABLE users ADD COLUMN theme_config TEXT NULL",
             "ALTER TABLE users MODIFY COLUMN company_assignment TEXT NULL",
+            "ALTER TABLE users MODIFY COLUMN password_hash VARCHAR(255) NOT NULL",
             "ALTER TABLE partners ADD COLUMN moa_file_name VARCHAR(255) NULL AFTER expiration_date",
             "ALTER TABLE partners ADD COLUMN moa_file_type VARCHAR(100) NULL AFTER moa_file_name",
             "ALTER TABLE partners ADD COLUMN moa_file_size INT UNSIGNED NULL DEFAULT 0 AFTER moa_file_type",

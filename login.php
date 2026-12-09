@@ -20,7 +20,13 @@ try {
     }
 
     $input = getJsonInput();
-    $rawUsername = trim((string)($input['username'] ?? ($input['accountIdentifier'] ?? ($input['account_identifier'] ?? ''))));
+    if (empty($input) && !empty($_POST) && is_array($_POST)) {
+        $input = $_POST;
+    }
+
+    $rawUsernameInput = (string)($input['username'] ?? ($input['email'] ?? ($input['accountIdentifier'] ?? ($input['account_identifier'] ?? ''))));
+    $rawUsernameClean = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $rawUsernameInput);
+    $rawUsername = trim(is_string($rawUsernameClean) ? $rawUsernameClean : $rawUsernameInput);
     $rawPassword = (string)($input['password'] ?? '');
     $password = trim($rawPassword);
 
@@ -33,101 +39,165 @@ try {
     }
 
     $pdo = getConnection();
-    $pwCol = resolveUserPasswordColumn($pdo);
+    $pwCols = resolveUserPasswordColumns($pdo);
+    $pwCol = $pwCols[0] ?? 'password_hash';
 
-    $stmt = $pdo->prepare('
-        SELECT * FROM users 
-        WHERE (LOWER(TRIM(username)) = LOWER(TRIM(?)) OR LOWER(TRIM(email)) = LOWER(TRIM(?))) 
-          AND status = "active"
-        ORDER BY (LOWER(TRIM(username)) = LOWER(TRIM(?))) DESC, id DESC
-        LIMIT 1
-    ');
-    $stmt->execute([$rawUsername, $rawUsername, $rawUsername]);
-    $row = $stmt->fetch();
+    $lookupLower = strtolower($rawUsername);
+    $candidateRows = [];
+    $seenUserIds = [];
 
-    if (!$row) {
-        $stStmt = $pdo->prepare('
+    $addCandidateRow = static function ($r) use (&$candidateRows, &$seenUserIds): void {
+        if (!is_array($r) || empty($r['id'])) {
+            return;
+        }
+        $uid = (int) $r['id'];
+        if (isset($seenUserIds[$uid])) {
+            return;
+        }
+        $seenUserIds[$uid] = true;
+        $candidateRows[] = $r;
+    };
+
+    $stmt = $pdo->prepare("
+        SELECT * FROM users
+        WHERE (
+            LOWER(TRIM(COALESCE(username, ''))) = ?
+            OR (COALESCE(email, '') != '' AND LOWER(TRIM(email)) = ?)
+        )
+          AND LOWER(TRIM(COALESCE(status, ''))) = 'active'
+        ORDER BY id DESC
+        LIMIT 10
+    ");
+    $stmt->execute([$lookupLower, $lookupLower]);
+    $directMatches = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    // Prioritize exact username matches over email-only matches
+    usort($directMatches, static function (array $a, array $b) use ($lookupLower): int {
+        $aExact = strtolower(trim((string) ($a['username'] ?? ''))) === $lookupLower ? 1 : 0;
+        $bExact = strtolower(trim((string) ($b['username'] ?? ''))) === $lookupLower ? 1 : 0;
+        if ($aExact !== $bExact) {
+            return $bExact <=> $aExact;
+        }
+        return ((int) ($b['id'] ?? 0)) <=> ((int) ($a['id'] ?? 0));
+    });
+    foreach ($directMatches as $dm) {
+        $addCandidateRow($dm);
+    }
+
+    if (empty($candidateRows)) {
+        $stStmt = $pdo->prepare("
             SELECT sp.id, sp.user_id, sp.full_name, sp.email, sp.lrn
             FROM student_profiles sp
-            WHERE (sp.lrn != "" AND TRIM(sp.lrn) = TRIM(?))
-               OR (sp.email != "" AND LOWER(TRIM(sp.email)) = LOWER(TRIM(?)))
+            WHERE (COALESCE(sp.lrn, '') != '' AND TRIM(sp.lrn) = ?)
+               OR (COALESCE(sp.email, '') != '' AND LOWER(TRIM(sp.email)) = ?)
             ORDER BY sp.id DESC
-            LIMIT 1
-        ');
-        $stStmt->execute([$rawUsername, $rawUsername]);
-        $stRow = $stStmt->fetch();
-        if ($stRow) {
+            LIMIT 5
+        ");
+        $stStmt->execute([$rawUsername, $lookupLower]);
+        $stRows = $stStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($stRows as $stRow) {
             if (!empty($stRow['user_id']) && (int)$stRow['user_id'] > 0) {
-                $uStmt = $pdo->prepare('SELECT * FROM users WHERE id = ? AND role = "student" AND status = "active" LIMIT 1');
+                $uStmt = $pdo->prepare("SELECT * FROM users WHERE id = ? AND LOWER(TRIM(COALESCE(role, ''))) = 'student' AND LOWER(TRIM(COALESCE(status, ''))) = 'active' LIMIT 1");
                 $uStmt->execute([(int)$stRow['user_id']]);
-                $row = $uStmt->fetch();
+                $addCandidateRow($uStmt->fetch(PDO::FETCH_ASSOC));
             }
-            if (!$row && !empty($stRow['email'])) {
-                $uStmt = $pdo->prepare('SELECT * FROM users WHERE role = "student" AND LOWER(TRIM(email)) = LOWER(TRIM(?)) AND status = "active" LIMIT 1');
-                $uStmt->execute([$stRow['email']]);
-                $row = $uStmt->fetch();
+            if (!empty($stRow['email'])) {
+                $uStmt = $pdo->prepare("SELECT * FROM users WHERE LOWER(TRIM(COALESCE(role, ''))) = 'student' AND LOWER(TRIM(COALESCE(email, ''))) = ? AND LOWER(TRIM(COALESCE(status, ''))) = 'active' ORDER BY id DESC LIMIT 3");
+                $uStmt->execute([strtolower(trim((string)$stRow['email']))]);
+                foreach ($uStmt->fetchAll(PDO::FETCH_ASSOC) as $uRow) {
+                    $addCandidateRow($uRow);
+                }
             }
         }
     }
 
-    if (!$row) {
-        $inactStmt = $pdo->prepare('SELECT id, status FROM users WHERE (LOWER(TRIM(username)) = LOWER(TRIM(?)) OR LOWER(TRIM(email)) = LOWER(TRIM(?))) LIMIT 1');
-        $inactStmt->execute([$rawUsername, $rawUsername]);
-        $inactRow = $inactStmt->fetch();
+    if (empty($candidateRows)) {
+        $inactStmt = $pdo->prepare("
+            SELECT id, status FROM users
+            WHERE LOWER(TRIM(COALESCE(username, ''))) = ?
+               OR (COALESCE(email, '') != '' AND LOWER(TRIM(email)) = ?)
+            ORDER BY id DESC
+            LIMIT 1
+        ");
+        $inactStmt->execute([$lookupLower, $lookupLower]);
+        $inactRow = $inactStmt->fetch(PDO::FETCH_ASSOC);
         if (!$inactRow) {
-            $inactSt = $pdo->prepare('
+            $inactSt = $pdo->prepare("
                 SELECT u.id, u.status
                 FROM student_profiles sp
-                INNER JOIN users u ON (u.id = sp.user_id OR (sp.email != "" AND LOWER(TRIM(u.email)) = LOWER(TRIM(sp.email))))
-                WHERE (sp.lrn != "" AND TRIM(sp.lrn) = TRIM(?))
-                   OR (sp.email != "" AND LOWER(TRIM(sp.email)) = LOWER(TRIM(?)))
+                INNER JOIN users u ON (
+                    u.id = sp.user_id
+                    OR (COALESCE(sp.email, '') != '' AND LOWER(TRIM(COALESCE(u.email, ''))) = LOWER(TRIM(sp.email)))
+                )
+                WHERE (COALESCE(sp.lrn, '') != '' AND TRIM(sp.lrn) = ?)
+                   OR (COALESCE(sp.email, '') != '' AND LOWER(TRIM(sp.email)) = ?)
+                ORDER BY u.id DESC
                 LIMIT 1
-            ');
-            $inactSt->execute([$rawUsername, $rawUsername]);
-            $inactRow = $inactSt->fetch();
+            ");
+            $inactSt->execute([$rawUsername, $lookupLower]);
+            $inactRow = $inactSt->fetch(PDO::FETCH_ASSOC);
         }
         if ($inactRow) {
-            $inactStatus = ucfirst($inactRow['status'] ?? 'Disabled');
-            logAudit($pdo, $rawUsername, (int)$inactRow['id'], 'Login Blocked - Deactivated', 'auth', null, 'failed', "Account is {$inactStatus}");
+            $inactStatus = ucfirst(trim((string)($inactRow['status'] ?? '')) ?: 'Disabled');
+            try {
+                logAudit($pdo, $rawUsername, (int)$inactRow['id'], 'Login Blocked - Deactivated', 'auth', null, 'failed', "Account is {$inactStatus}");
+            } catch (Throwable $e) {}
             jsonError("This account is currently {$inactStatus}. Access is disabled. Please contact your school administrator.", 403);
         }
 
         recordFailedLoginAttempt($rawUsername);
-        logAudit($pdo, $rawUsername, null, 'Login Attempt', 'auth', null, 'failed', 'User not found');
+        try {
+            logAudit($pdo, $rawUsername, null, 'Login Attempt', 'auth', null, 'failed', 'User not found');
+        } catch (Throwable $e) {}
         jsonError('Invalid login credentials.');
     }
 
-    $username = $row['username'];
-
-    $hashCandidates = array_values(array_unique(array_filter([
-        trim((string)($row[$pwCol] ?? '')),
-        trim((string)($row['password_hash'] ?? '')),
-        trim((string)($row['pin_hash'] ?? '')),
-    ], fn($h) => $h !== '')));
-
-    $isPasswordValid = false;
-    $matchedHash = '';
-    foreach ($hashCandidates as $cand) {
-        if (password_verify($password, $cand) || ($rawPassword !== $password && password_verify($rawPassword, $cand))) {
-            $isPasswordValid = true;
-            $matchedHash = $cand;
+    $row = null;
+    $verifyResult = ['valid' => false, 'matchedHash' => '', 'needsRehash' => false, 'matchedPlain' => ''];
+    foreach ($candidateRows as $candRow) {
+        $res = verifyUserPasswordAgainstRow($candRow, $rawPassword, $pwCol);
+        if (!empty($res['valid'])) {
+            $row = $candRow;
+            $verifyResult = $res;
             break;
         }
     }
 
-    if ($isPasswordValid && $pwCol === 'password_hash' && empty($row['password_hash']) && $matchedHash !== '') {
-        try {
-            $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([$matchedHash, (int)$row['id']]);
-        } catch (Throwable $e) {}
-    }
-
-    if (!$isPasswordValid) {
+    if (!$row) {
+        $primaryRow = $candidateRows[0];
+        $username = (string)($primaryRow['username'] ?? $rawUsername);
         recordFailedLoginAttempt($rawUsername);
         if ($username !== $rawUsername) {
             recordFailedLoginAttempt($username);
         }
-        logAudit($pdo, $username, (int) $row['id'], 'Login Attempt', 'auth', null, 'failed', 'Invalid password');
+        try {
+            logAudit($pdo, $username, (int)$primaryRow['id'], 'Login Attempt', 'auth', null, 'failed', 'Invalid password');
+        } catch (Throwable $e) {}
         jsonError('Invalid login credentials.');
+    }
+
+    $username = (string)$row['username'];
+    $matchedHash = (string)($verifyResult['matchedHash'] ?? '');
+    $needsRehash = !empty($verifyResult['needsRehash']);
+    $matchedPlain = (string)($verifyResult['matchedPlain'] ?? $password);
+
+    $needsColumnSync = false;
+    foreach ($pwCols as $colName) {
+        if (empty($row[$colName])) {
+            $needsColumnSync = true;
+            break;
+        }
+    }
+
+    if ($needsRehash || $needsColumnSync) {
+        try {
+            $hashToStore = $needsRehash
+                ? password_hash($matchedPlain !== '' ? $matchedPlain : $password, PASSWORD_DEFAULT)
+                : $matchedHash;
+            if ($hashToStore !== '') {
+                persistUserPasswordHash($pdo, (int)$row['id'], $hashToStore);
+            }
+        } catch (Throwable $e) {}
     }
 
     clearLoginAttempts($rawUsername);
@@ -208,14 +278,18 @@ try {
 
         $deploymentBlockReason = evaluateStudentLoginDeploymentEligibility($pdo, is_array($spRow) ? $spRow : null, is_array($row) ? $row : null);
         if ($deploymentBlockReason !== null) {
-            logAudit($pdo, $username, (int) $row['id'], 'Login Blocked - Incomplete Deployment', 'auth', null, 'blocked', $deploymentBlockReason);
+            try {
+                logAudit($pdo, $username, (int) $row['id'], 'Login Blocked - Incomplete Deployment', 'auth', null, 'failed', $deploymentBlockReason);
+            } catch (Throwable $e) {}
             jsonError($deploymentBlockReason, 403);
         }
     }
 
     $_SESSION['user'] = $sessionData;
 
-    logAudit($pdo, $username, (int) $row['id'], 'Login', 'auth', null, 'success');
+    try {
+        logAudit($pdo, $username, (int) $row['id'], 'Login', 'auth', null, 'success');
+    } catch (Throwable $e) {}
 
     jsonSuccess($sessionData);
 
