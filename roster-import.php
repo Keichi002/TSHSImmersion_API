@@ -161,7 +161,24 @@ try {
     ');
 
     $isPreview = !empty($_GET['preview']) || !empty($_POST['preview']);
-    $emailConflictStmt = $pdo->prepare('SELECT lrn, full_name FROM student_profiles WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND lrn != ? LIMIT 1');
+    $userExistsStmt = $pdo->prepare('SELECT 1 FROM users WHERE id = ? LIMIT 1');
+    $isOrphanStudentProfile = function (array $row) use ($userExistsStmt): bool {
+        if (strtolower(trim((string)($row['status'] ?? 'active'))) !== 'active') {
+            return true;
+        }
+        $uId = (int)($row['user_id'] ?? 0);
+        if ($uId > 0) {
+            $userExistsStmt->execute([$uId]);
+            return !$userExistsStmt->fetchColumn();
+        }
+        $tId = (int)($row['teacher_id'] ?? 0);
+        if ($tId > 0) {
+            $userExistsStmt->execute([$tId]);
+            return !$userExistsStmt->fetchColumn();
+        }
+        return false;
+    };
+    $emailConflictStmt = $pdo->prepare('SELECT id, lrn, full_name, user_id, teacher_id, status FROM student_profiles WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND lrn != ? LIMIT 1');
 
     $previewRows = [];
     $importedRows = [];
@@ -237,6 +254,14 @@ try {
         if ($email !== '') {
             $emailConflictStmt->execute([$email, $lrn]);
             $conflictRow = $emailConflictStmt->fetch(PDO::FETCH_ASSOC);
+            if ($conflictRow && $isOrphanStudentProfile($conflictRow)) {
+                if (!$isPreview) {
+                    try {
+                        $pdo->prepare('DELETE FROM student_profiles WHERE id = ?')->execute([(int)$conflictRow['id']]);
+                    } catch (Throwable $e) {}
+                }
+                $conflictRow = null;
+            }
             if ($conflictRow) {
                 $reason = 'Email already registered to another student (' . $conflictRow['full_name'] . ')';
                 $skippedRows[] = [
