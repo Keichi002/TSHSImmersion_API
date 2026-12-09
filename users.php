@@ -430,8 +430,6 @@ try {
             }
             $newPasswordHash = password_hash($newPassword, PASSWORD_DEFAULT);
 
-            persistUserPasswordHash($pdo, (int)$userRow['id'], $newPasswordHash);
-
             $senderName = $actor['fullName'] ?? ($actor['full_name'] ?? ($actor['username'] ?? 'Work Immersion Coordinator'));
             if ($userRow['role'] === 'student') {
                 $spStmt = $pdo->prepare("SELECT teacher_name FROM student_profiles WHERE user_id = ? OR email = ? LIMIT 1");
@@ -448,6 +446,11 @@ try {
                 $errorMsg = $e->getMessage();
             }
 
+            // Only update the stored password after email delivery actually succeeds so failed SMTP never locks out a user
+            if ($sent) {
+                persistUserPasswordHash($pdo, (int)$userRow['id'], $newPasswordHash);
+            }
+
             logAudit(
                 $pdo,
                 $actor['username'],
@@ -456,20 +459,19 @@ try {
                 'user',
                 (int)$userRow['id'],
                 $sent ? 'success' : 'failed',
-                $sent ? "Sent credentials to {$email}" : "Failed: {$errorMsg}"
-            );
-
-            createNotification(
-                $pdo,
-                $userRow['username'],
-                $userRow['role'],
-                'account_credentials_sent',
-                'Account Credentials Sent',
-                "Your login credentials and password have been dispatched to your email ({$email}).",
-                (int)$userRow['id']
+                $sent ? "Sent credentials to {$email}" : "Failed (existing password preserved): {$errorMsg}"
             );
 
             if ($sent) {
+                createNotification(
+                    $pdo,
+                    $userRow['username'],
+                    $userRow['role'],
+                    'account_credentials_sent',
+                    'Account Credentials Sent',
+                    "Your login credentials and password have been dispatched to your email ({$email}).",
+                    (int)$userRow['id']
+                );
                 jsonSuccess([
                     'sent' => true,
                     'userId' => (int)$userRow['id'],
@@ -479,16 +481,19 @@ try {
                     'message' => "Account information and login password successfully sent to {$email}."
                 ]);
             } else {
-                jsonError("Failed to deliver email to {$email}. Please verify your email/SMTP settings. " . ($errorMsg ? "({$errorMsg})" : ""), 500);
+                jsonError("Failed to deliver email to {$email}. Existing password was NOT changed. Please verify your email/SMTP settings. " . ($errorMsg ? "({$errorMsg})" : ""), 500);
             }
         }
 
         if (isset($input['action']) && $input['action'] === 'send_all_credentials') {
             $targetRole = strtolower(trim($input['role'] ?? 'all'));
-            $whereRole = ($targetRole !== 'all' && in_array($targetRole, VALID_ROLES, true)) ? "AND role = ?" : "";
+            if ($targetRole === 'admin') {
+                jsonError('Bulk credential reset is disabled for Administrator accounts to prevent accidental lockout.', 403);
+            }
+            $whereRole = ($targetRole !== 'all' && in_array($targetRole, VALID_ROLES, true)) ? "AND LOWER(TRIM(COALESCE(role, ''))) = ?" : "";
             $params = ($whereRole !== '') ? [$targetRole] : [];
 
-            $stmt = $pdo->prepare("SELECT id, full_name, username, email, role FROM users WHERE status = 'active' AND email IS NOT NULL AND email != '' {$whereRole} ORDER BY id ASC");
+            $stmt = $pdo->prepare("SELECT id, full_name, username, email, role FROM users WHERE LOWER(TRIM(COALESCE(status, ''))) = 'active' AND LOWER(TRIM(COALESCE(role, ''))) != 'admin' AND email IS NOT NULL AND email != '' {$whereRole} ORDER BY id ASC");
             $stmt->execute($params);
             $activeUsers = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -497,11 +502,11 @@ try {
                     'totalEligible' => 0,
                     'sentCount'     => 0,
                     'failedCount'   => 0,
-                    'message'       => 'No active accounts with valid email addresses were found to send.'
+                    'message'       => 'No eligible non-admin active accounts with valid email addresses were found to send.'
                 ]);
             }
 
-            $senderName = $sessionUser['fullName'] ?? ($sessionUser['full_name'] ?? 'Work Immersion Coordinator');
+            $senderName = $actor['fullName'] ?? ($actor['full_name'] ?? ($actor['username'] ?? 'Work Immersion Coordinator'));
             $sentCount = 0;
             $failedCount = 0;
             $details = [];
@@ -515,7 +520,6 @@ try {
                 }
 
                 $newPassword = generateComplexPassword();
-                persistUserPasswordHash($pdo, (int)$u['id'], password_hash($newPassword, PASSWORD_DEFAULT));
 
                 $uSender = $senderName;
                 if ($u['role'] === 'student') {
@@ -533,6 +537,7 @@ try {
                 }
 
                 if ($isSent) {
+                    persistUserPasswordHash($pdo, (int)$u['id'], password_hash($newPassword, PASSWORD_DEFAULT));
                     $sentCount++;
                     $details[] = ['username' => $u['username'], 'email' => $uEmail, 'status' => 'sent'];
                     createNotification($pdo, $u['username'], $u['role'], 'account_credentials_sent', 'Account Credentials Sent', "Your login password has been updated and emailed to {$uEmail}.", (int)$u['id']);
