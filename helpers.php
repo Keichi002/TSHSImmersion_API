@@ -1916,13 +1916,14 @@ function generateComplexPassword(int $length = 12): string
 }
 
 /**
- * Validate minimum password length (at least 8 characters) for account creation, password resets, and updates.
+ * Validate minimum password length (at least 4 characters, no character-type restrictions)
+ * for account creation, password resets, and updates.
  * Returns null if valid, or a descriptive error message otherwise.
  */
 function validateComplexPassword(string $password): ?string
 {
-    if (strlen($password) < 8) {
-        return 'Password must be at least 8 characters long.';
+    if (strlen($password) < 4) {
+        return 'Password must be at least 4 characters long.';
     }
     return null;
 }
