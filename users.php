@@ -774,6 +774,7 @@ try {
                             $pdo->prepare('UPDATE dtr_records SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')->execute([$uId]);
                             $pdo->prepare('UPDATE files SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')->execute([$uId]);
                             clearDeletedTeacherFromAcademicRecords($pdo, $row);
+                            deleteNonStudentAccountCascade($pdo, $row);
                         }
                         if ($uUsername !== '') {
                             try {
@@ -1329,6 +1330,15 @@ try {
             syncCompanyMonitorStudents($pdo, parseCompanyAssignmentList($companyAssignment));
         }
 
+        if ($role !== 'student') {
+            purgeOrphanedDataForNewUser($pdo, $role, [
+                'userId'   => $id,
+                'username' => $username,
+                'email'    => $email,
+                'fullName' => $fullName,
+            ]);
+        }
+
         if ($role === 'student') {
             $lrn = trim($input['lrn'] ?? '');
             if ($lrn === '') {
@@ -1497,7 +1507,14 @@ try {
                     (int)$existingSp['id']
                 ]);
             } else {
-                
+                purgeOrphanedDataForNewUser($pdo, 'student', [
+                    'userId'   => $id,
+                    'username' => $username,
+                    'email'    => $email !== '' ? $email : "{$username}@tshs.edu.ph",
+                    'fullName' => $fullName,
+                    'lrn'      => $lrn,
+                ]);
+
                 $stIns = $pdo->prepare('
                     INSERT INTO student_profiles (
                         user_id, full_name, first_name, middle_name, last_name, suffix, lrn, track, section, school_year, company_assignment, contact_number, email, 
@@ -2288,6 +2305,7 @@ try {
             $pdo->prepare('UPDATE files SET teacher_id = NULL, teacher_username = NULL WHERE teacher_id = ?')
                 ->execute([$userId]);
             clearDeletedTeacherFromAcademicRecords($pdo, $existing);
+            deleteNonStudentAccountCascade($pdo, $existing);
         }
 
         try {

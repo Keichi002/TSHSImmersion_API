@@ -742,7 +742,7 @@ try {
         }
 
         $userId = null;
-        $uCheck = $pdo->prepare('SELECT id FROM users WHERE role = "student" AND (email = ? OR full_name = ?) LIMIT 1');
+        $uCheck = $pdo->prepare('SELECT id, username FROM users WHERE role = "student" AND (email = ? OR full_name = ?) LIMIT 1');
         $uCheck->execute([$email, $fullName]);
         $uRow = $uCheck->fetch();
         if ($uRow) {
@@ -900,6 +900,14 @@ try {
                 'updated' => true
             ]);
         }
+
+        purgeOrphanedDataForNewUser($pdo, 'student', [
+            'userId'   => (int)($userId ?: 0),
+            'username' => trim((string)($input['username'] ?? ($uRow['username'] ?? ''))),
+            'email'    => $email,
+            'fullName' => $fullName,
+            'lrn'      => $lrn,
+        ]);
 
         $stmt = $pdo->prepare('
             INSERT INTO student_profiles (
