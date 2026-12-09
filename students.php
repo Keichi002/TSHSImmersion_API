@@ -887,6 +887,7 @@ try {
                     guardian = COALESCE(NULLIF(?, ""), guardian),
                     guardian_contact = COALESCE(NULLIF(?, ""), guardian_contact),
                     photo = CASE WHEN ? = "__CLEAR__" THEN NULL ELSE COALESCE(NULLIF(?, ""), photo) END,
+                    status = "active",
                     teacher_id = COALESCE(?, teacher_id),
                     teacher_username = COALESCE(?, teacher_username),
                     teacher_name = COALESCE(?, teacher_name)
