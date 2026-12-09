@@ -153,6 +153,86 @@ function syncJournalRecord(PDO $pdo, array $record, string $localId): array {
         return ['status' => 'failed', 'error' => 'Missing required fields: username, date, tasksCompleted'];
     }
 
+    $journalDateNorm = substr($journalDate, 0, 10);
+    $uidSync = 0;
+    $spIdSync = 0;
+    try {
+        $uStmt = $pdo->prepare('SELECT id FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
+        $uStmt->execute([$username]);
+        $uidSync = (int)($uStmt->fetchColumn() ?: 0);
+
+        $spStmt = $pdo->prepare('SELECT id FROM student_profiles WHERE (user_id = ? AND ? > 0) OR (email IS NOT NULL AND email != "" AND LOWER(TRIM(email)) = LOWER(TRIM(?))) OR (? != "" AND LOWER(TRIM(full_name)) = LOWER(TRIM(?))) LIMIT 1');
+        $spStmt->execute([$uidSync, $uidSync, $username, $studentName, $studentName]);
+        $spIdSync = (int)($spStmt->fetchColumn() ?: 0);
+    } catch (Throwable $e) {}
+
+    $dtrStmt = $pdo->prepare("
+        SELECT id, time_in, time_out, am_time_in, am_time_out, pm_time_in, pm_time_out, hours_rendered, status
+        FROM dtr_records
+        WHERE shift_date = ?
+          AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('absent', 'unexcused', 'make-up duty')
+          AND (
+              (student_id = ? AND ? > 0)
+              OR (student_id = ? AND ? > 0)
+              OR LOWER(TRIM(username)) = LOWER(TRIM(?))
+              OR (? != '' AND LOWER(TRIM(student_name)) = LOWER(TRIM(?)))
+          )
+        ORDER BY id DESC
+    ");
+    $dtrStmt->execute([$journalDateNorm, $spIdSync, $spIdSync, $uidSync, $uidSync, $username, $studentName, $studentName]);
+    $dtrRows = $dtrStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $validTime = static function ($v): string {
+        $s = trim((string)($v ?? ''));
+        if ($s === '' || $s === '--' || $s === '—' || strtolower($s) === 'null' || $s === '00:00' || $s === '00:00:00') {
+            return '';
+        }
+        if (preg_match('/(\d{1,2}):(\d{2})/', $s, $m)) {
+            $hm = str_pad((string)(int)$m[1], 2, '0', STR_PAD_LEFT) . ':' . $m[2];
+            return $hm === '00:00' ? '' : $hm;
+        }
+        return '';
+    };
+
+    $matchedDtr = null;
+    $recTimeIn = '';
+    $recTimeOut = '';
+    foreach ($dtrRows as $dtrRow) {
+        $candIn = $validTime($dtrRow['time_in'] ?? '') ?: ($validTime($dtrRow['am_time_in'] ?? '') ?: $validTime($dtrRow['pm_time_in'] ?? ''));
+        $candOut = $validTime($dtrRow['time_out'] ?? '') ?: ($validTime($dtrRow['pm_time_out'] ?? '') ?: $validTime($dtrRow['am_time_out'] ?? ''));
+        if ($candIn !== '' && $candOut !== '') {
+            $matchedDtr = $dtrRow;
+            $recTimeIn = $candIn;
+            $recTimeOut = $candOut;
+            break;
+        }
+    }
+
+    if (!$matchedDtr) {
+        return ['status' => 'failed', 'error' => "Cannot submit journal for {$journalDateNorm}: completed Time In and Time Out are required."];
+    }
+
+    $timeIn = $recTimeIn;
+    $timeOut = $recTimeOut;
+    if ((float)($matchedDtr['hours_rendered'] ?? 0) > 0) {
+        $hoursRendered = round((float)$matchedDtr['hours_rendered'], 2);
+    } else {
+        $inParts = array_map('intval', explode(':', $recTimeIn));
+        $outParts = array_map('intval', explode(':', $recTimeOut));
+        $startMins = $inParts[0] * 60 + $inParts[1];
+        $endMins = $outParts[0] * 60 + $outParts[1];
+        if ($endMins > $startMins) {
+            $totalMins = $endMins - $startMins;
+            if ($startMins < 720 && $endMins > 720) {
+                $overlap = min($endMins, 780) - max($startMins, 720);
+                if ($overlap > 0) $totalMins = max(0, $totalMins - $overlap);
+            }
+            $hoursRendered = round(min(8.0, $totalMins / 60.0), 2);
+        } else {
+            $hoursRendered = 0.0;
+        }
+    }
+
     $dupCheck = $pdo->prepare('SELECT id FROM accomplishment_journals WHERE username = ? AND journal_date = ? LIMIT 1');
     $dupCheck->execute([$username, $journalDate]);
     if ($dupRow = $dupCheck->fetch(PDO::FETCH_ASSOC)) {

@@ -743,6 +743,10 @@ try {
         }
         $date        = trim($input['date'] ?? date('Y-m-d'));
 
+        $matchedDtr = null;
+        $recTimeIn = '';
+        $recTimeOut = '';
+
         if ($actorRole === 'student') {
             $comp = checkStudentRequirementCompliance($pdo, $username);
             if (!$comp['compliant']) {
@@ -751,11 +755,87 @@ try {
                     'missing'        => $comp['missing']
                 ]);
             }
+
+            $dtrShiftDate = substr($date, 0, 10);
+            $spIdForDtr = (int)($spRow['id'] ?? 0);
+            $uidForDtr = (int)($sessionUser['id'] ?? 0);
+            $dtrStmt = $pdo->prepare("
+                SELECT id, time_in, time_out, am_time_in, am_time_out, pm_time_in, pm_time_out, hours_rendered, status
+                FROM dtr_records
+                WHERE shift_date = ?
+                  AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('absent', 'unexcused', 'make-up duty')
+                  AND (
+                      (student_id = ? AND ? > 0)
+                      OR (student_id = ? AND ? > 0)
+                      OR LOWER(TRIM(username)) = LOWER(TRIM(?))
+                      OR (? != '' AND LOWER(TRIM(student_name)) = LOWER(TRIM(?)))
+                  )
+                ORDER BY id DESC
+            ");
+            $dtrStmt->execute([$dtrShiftDate, $spIdForDtr, $spIdForDtr, $uidForDtr, $uidForDtr, $username, $studentName, $studentName]);
+            $dtrRows = $dtrStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            $validTime = static function ($v): string {
+                $s = trim((string)($v ?? ''));
+                if ($s === '' || $s === '--' || $s === '—' || strtolower($s) === 'null' || $s === '00:00' || $s === '00:00:00') {
+                    return '';
+                }
+                if (preg_match('/(\d{1,2}):(\d{2})/', $s, $m)) {
+                    $hm = str_pad((string)(int)$m[1], 2, '0', STR_PAD_LEFT) . ':' . $m[2];
+                    return $hm === '00:00' ? '' : $hm;
+                }
+                return '';
+            };
+
+            $hasClockedInOnly = false;
+            foreach ($dtrRows as $dtrRow) {
+                $candIn = $validTime($dtrRow['time_in'] ?? '') ?: ($validTime($dtrRow['am_time_in'] ?? '') ?: $validTime($dtrRow['pm_time_in'] ?? ''));
+                $candOut = $validTime($dtrRow['time_out'] ?? '') ?: ($validTime($dtrRow['pm_time_out'] ?? '') ?: $validTime($dtrRow['am_time_out'] ?? ''));
+                if ($candIn !== '' && $candOut !== '') {
+                    $matchedDtr = $dtrRow;
+                    $recTimeIn = $candIn;
+                    $recTimeOut = $candOut;
+                    break;
+                }
+                if ($candIn !== '') {
+                    $hasClockedInOnly = true;
+                }
+            }
+
+            if (!$matchedDtr) {
+                if ($hasClockedInOnly) {
+                    jsonError("You must complete Time Out for {$dtrShiftDate} before submitting a Daily Learning Journal.", 403, ['attendanceGate' => true]);
+                }
+                jsonError("You must complete both Time In and Time Out for {$dtrShiftDate} before submitting a Daily Learning Journal.", 403, ['attendanceGate' => true]);
+            }
         }
 
         $timeIn    = trim($input['timeIn'] ?? '08:00');
         $timeOut   = trim($input['timeOut'] ?? '17:00');
         $hours     = isset($input['hoursRendered']) ? (float)$input['hoursRendered'] : 8.0;
+
+        if ($matchedDtr) {
+            $timeIn = $recTimeIn;
+            $timeOut = $recTimeOut;
+            if ((float)($matchedDtr['hours_rendered'] ?? 0) > 0) {
+                $hours = round((float)$matchedDtr['hours_rendered'], 2);
+            } else {
+                $inParts = array_map('intval', explode(':', $recTimeIn));
+                $outParts = array_map('intval', explode(':', $recTimeOut));
+                $startMins = $inParts[0] * 60 + $inParts[1];
+                $endMins = $outParts[0] * 60 + $outParts[1];
+                if ($endMins > $startMins) {
+                    $totalMins = $endMins - $startMins;
+                    if ($startMins < 720 && $endMins > 720) {
+                        $overlap = min($endMins, 780) - max($startMins, 720);
+                        if ($overlap > 0) $totalMins = max(0, $totalMins - $overlap);
+                    }
+                    $hours = round(min(8.0, $totalMins / 60.0), 2);
+                } else {
+                    $hours = 0.0;
+                }
+            }
+        }
         $tasks     = trim($input['tasksCompleted'] ?? $input['activitySummary'] ?? 'Performed daily work immersion assignments.');
         $skills    = trim($input['skillsApplied'] ?? $input['skillsLearned'] ?? '');
         $problems  = trim($input['problemsEncountered'] ?? 'None');
