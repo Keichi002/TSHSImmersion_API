@@ -5,7 +5,7 @@ require_once __DIR__ . '/helpers.php';
 
 setCorsHeaders();
 
-if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
     http_response_code(200);
     exit;
 }
@@ -84,19 +84,26 @@ function normalizeAnnouncementAudienceBucket(?string $audience, ?string $targetV
     if ($raw === '' && $targetValue !== null) {
         $raw = strtolower(trim((string) $targetValue));
     }
-    if (in_array($raw, ['monitor', 'monitors', 'teacher monitor', 'teacher monitors', 'teacher_monitor', 'teacher_monitors', 'teacher monitors only'], true)) {
+    if (in_array($raw, [
+        'monitor', 'monitors',
+        'teacher monitor', 'teacher monitors',
+        'teacher_monitor', 'teacher_monitors',
+        'teacher-monitor', 'teacher-monitors',
+        'teacher monitor only', 'teacher monitors only',
+        'teacher monitoring', 'monitoring teacher', 'monitoring teachers',
+    ], true)) {
         return 'monitor';
     }
-    if (in_array($raw, ['teachers & monitors', 'teachers and monitors', 'all teachers and monitors'], true)) {
+    if (in_array($raw, ['teachers & monitors', 'teachers and monitors', 'all teachers & monitors', 'all teachers and monitors'], true)) {
         return 'teachers_and_monitors';
     }
-    if (in_array($raw, ['teacher', 'teachers', 'adviser', 'advisers', 'teacher adviser', 'teacher advisers', 'teacher advisers only'], true)) {
+    if (in_array($raw, ['teacher', 'teachers', 'adviser', 'advisers', 'teacher adviser', 'teacher advisers', 'teacher adviser only', 'teacher advisers only'], true)) {
         return 'teacher';
     }
-    if (in_array($raw, ['student', 'students', 'student intern', 'student interns', 'student interns only'], true)) {
+    if (in_array($raw, ['student', 'students', 'student intern', 'student interns', 'student intern only', 'student interns only'], true)) {
         return 'student';
     }
-    if (in_array($raw, ['supervisor', 'supervisors', 'industry supervisor', 'industry supervisors', 'industry supervisors only'], true)) {
+    if (in_array($raw, ['supervisor', 'supervisors', 'industry supervisor', 'industry supervisors', 'industry supervisor only', 'industry supervisors only'], true)) {
         return 'supervisor';
     }
     return 'everyone';
@@ -105,19 +112,19 @@ function normalizeAnnouncementAudienceBucket(?string $audience, ?string $targetV
 function buildAnnouncementAudienceSqlForRole(string $effectiveRole): string
 {
     $norm = normalizeAnnouncementCallerRole($effectiveRole);
-    $everyoneList = "'everyone', 'all', 'all portals', 'all users', 'all portal users'";
+    $everyoneList = "'everyone', 'everyone (all portals)', 'all', 'all portals', 'all users', 'all portal users'";
     if ($norm === 'student') {
-        $vals = "{$everyoneList}, 'student', 'students', 'student intern', 'student interns', 'student interns only'";
+        $vals = "{$everyoneList}, 'student', 'students', 'student intern', 'student interns', 'student intern only', 'student interns only'";
     } elseif ($norm === 'monitor') {
-        $vals = "{$everyoneList}, 'monitor', 'monitors', 'teacher monitor', 'teacher monitors', 'teacher_monitor', 'teacher_monitors', 'teacher monitors only', 'teachers & monitors', 'teachers and monitors'";
+        $vals = "{$everyoneList}, 'monitor', 'monitors', 'teacher monitor', 'teacher monitors', 'teacher_monitor', 'teacher_monitors', 'teacher-monitor', 'teacher-monitors', 'teacher monitor only', 'teacher monitors only', 'teacher monitoring', 'monitoring teacher', 'monitoring teachers', 'teachers & monitors', 'teachers and monitors', 'all teachers & monitors', 'all teachers and monitors'";
     } elseif ($norm === 'teacher') {
-        $vals = "{$everyoneList}, 'teacher', 'teachers', 'adviser', 'advisers', 'teacher adviser', 'teacher advisers', 'teacher advisers only', 'teachers & monitors', 'teachers and monitors'";
+        $vals = "{$everyoneList}, 'teacher', 'teachers', 'adviser', 'advisers', 'teacher adviser', 'teacher advisers', 'teacher adviser only', 'teacher advisers only', 'teachers & monitors', 'teachers and monitors', 'all teachers & monitors', 'all teachers and monitors'";
     } elseif ($norm === 'supervisor') {
-        $vals = "{$everyoneList}, 'supervisor', 'supervisors', 'industry supervisor', 'industry supervisors', 'industry supervisors only'";
+        $vals = "{$everyoneList}, 'supervisor', 'supervisors', 'industry supervisor', 'industry supervisors', 'industry supervisor only', 'industry supervisors only'";
     } else {
         $vals = $everyoneList;
     }
-    return "(LOWER(TRIM(COALESCE(a.audience, ''))) IN ({$vals}) OR (TRIM(COALESCE(a.audience, '')) = '' AND LOWER(TRIM(COALESCE(a.target_value, ''))) IN ({$vals})))";
+    return "(LOWER(TRIM(COALESCE(a.audience, ''))) IN ({$vals}) OR (TRIM(COALESCE(a.audience, '')) = '' AND (TRIM(COALESCE(a.target_value, '')) = '' OR LOWER(TRIM(COALESCE(a.target_value, ''))) IN ({$vals}))))";
 }
 
 function resolveAdminAnnouncementRecipients(PDO $pdo, string $audience, string $targetValue = '', array $specificUsernames = []): array
@@ -176,8 +183,12 @@ try {
                 $rStmt = $pdo->prepare('SELECT role, sub_role FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1');
                 $rStmt->execute([$username]);
                 if ($rRow = $rStmt->fetch(PDO::FETCH_ASSOC)) {
-                    if ($rawRole === '') $rawRole = strtolower(trim((string)($rRow['role'] ?? '')));
-                    if ($rawSubRole === '') $rawSubRole = strtolower(trim((string)($rRow['sub_role'] ?? '')));
+                    $dbRole = strtolower(trim((string)($rRow['role'] ?? '')));
+                    $dbSubRole = strtolower(trim((string)($rRow['sub_role'] ?? '')));
+                    if ($rawRole === '' || ($rawRole === 'teacher' && in_array($dbRole, ['monitor', 'teacher_monitor', 'teacher monitor'], true))) {
+                        $rawRole = $dbRole;
+                    }
+                    if ($rawSubRole === '') $rawSubRole = $dbSubRole;
                 }
             } catch (Throwable $e) {}
         }
