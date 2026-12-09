@@ -299,6 +299,7 @@ try {
                     'imageData'       => $r['image_data'] ?? null,
                     'status'          => $r['status'],
                     'authorRole'      => $r['author_role'] ?? 'teacher',
+                    'authorId'        => isset($r['author_id']) ? (int)$r['author_id'] : null,
                     'authorName'      => $r['author_name'] ?? ($r['created_by'] ?? 'Teacher'),
                     'createdBy'       => $r['created_by'],
                     'createdAt'       => $r['created_at'],
@@ -418,6 +419,7 @@ try {
                 'imageData'       => $r['image_data'] ?? null,
                 'status'          => $r['status'],
                 'authorRole'      => $r['author_role'] ?? 'admin',
+                'authorId'        => isset($r['author_id']) ? (int)$r['author_id'] : null,
                 'authorName'      => $r['author_name'] ?? ($r['created_by'] ?? 'Coordinator'),
                 'createdBy'       => $r['created_by'],
                 'createdAt'       => $r['created_at'],
@@ -432,9 +434,77 @@ try {
 
     
     
+    $rawInput = ($method === 'POST' || $method === 'DELETE') ? getJsonInput() : [];
+    $isDeleteRequest = ($method === 'DELETE')
+        || ($method === 'POST' && strtolower(trim((string)($rawInput['action'] ?? ($_POST['action'] ?? '')))) === 'delete');
+
+    if ($isDeleteRequest) {
+        $actor = requireAuth(['admin', 'teacher', 'monitor']);
+        $input = $rawInput;
+        $id = isset($input['id']) ? (int)$input['id'] : (isset($_GET['id']) ? (int)$_GET['id'] : null);
+
+        if (!$id && (!empty($input['title']) || !empty($_GET['title']))) {
+            $t = trim((string)($input['title'] ?? $_GET['title'] ?? ''));
+            $find = $pdo->prepare('SELECT id FROM announcements WHERE title = ? LIMIT 1');
+            $find->execute([$t]);
+            $fId = $find->fetchColumn();
+            if ($fId) $id = (int)$fId;
+        }
+
+        if (!$id) {
+            jsonError('Announcement ID is required for deletion.', 400);
+        }
+
+        $stmt = $pdo->prepare('SELECT id, title, author_id, author_name, author_role, created_by FROM announcements WHERE id = ? LIMIT 1');
+        $stmt->execute([$id]);
+        $ann = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$ann) {
+            jsonError('Announcement not found.', 404);
+        }
+
+        $actorRoleNorm = strtolower(trim((string)($actor['role'] ?? '')));
+        if ($actorRoleNorm !== 'admin') {
+            $actorIdVal = (int)($actor['userId'] ?? ($actor['id'] ?? 0));
+            $actorUsernameLower = strtolower(trim((string)($actor['username'] ?? '')));
+            $actorFullNameLower = strtolower(trim((string)($actor['full_name'] ?? ($actor['fullName'] ?? ''))));
+            $annAuthorId = isset($ann['author_id']) ? (int)$ann['author_id'] : 0;
+            $annCreatedBy = strtolower(trim((string)($ann['created_by'] ?? '')));
+            $annAuthorName = strtolower(trim((string)($ann['author_name'] ?? '')));
+
+            $isOwner = ($actorIdVal > 0 && $annAuthorId > 0 && $actorIdVal === $annAuthorId)
+                || ($actorUsernameLower !== '' && ($annCreatedBy === $actorUsernameLower || $annAuthorName === $actorUsernameLower))
+                || ($actorFullNameLower !== '' && ($annCreatedBy === $actorFullNameLower || $annAuthorName === $actorFullNameLower));
+
+            if (!$isOwner) {
+                jsonError('You can only delete announcements that you created.', 403);
+            }
+        }
+
+        try {
+            $pdo->prepare('DELETE FROM announcement_recipients WHERE announcement_id = ?')->execute([$id]);
+            $pdo->prepare("DELETE FROM notifications WHERE type = 'announcement' AND related_id = ?")->execute([(string)$id]);
+        } catch (Throwable $e) {}
+
+        $delStmt = $pdo->prepare('DELETE FROM announcements WHERE id = ?');
+        $delStmt->execute([$id]);
+
+        logAudit(
+            $pdo,
+            $actor['username'],
+            $actor['userId'] ?? ($actor['id'] ?? null),
+            'Deleted announcement',
+            'announcement',
+            $id,
+            'success',
+            'Title: ' . ($ann['title'] ?? 'ID ' . $id)
+        );
+
+        jsonSuccess(['deleted' => true, 'id' => $id]);
+    }
+
     if ($method === 'POST') {
         $actor = requireAuth(['admin', 'teacher']);
-        $input = getJsonInput();
+        $input = $rawInput;
 
         $title = trim($input['title'] ?? '');
         $message = trim($input['message'] ?? '');
@@ -830,50 +900,6 @@ try {
             'createdAt' => $existing['created_at'],
             'updatedAt' => $now
         ]);
-    }
-
-    
-    
-    if ($method === 'DELETE') {
-        $actor = requireAuth(['admin', 'teacher']);
-        $input = getJsonInput();
-        $id = isset($input['id']) ? (int)$input['id'] : (isset($_GET['id']) ? (int)$_GET['id'] : null);
-
-        if (!$id && (!empty($input['title']) || !empty($_GET['title']))) {
-            $t = trim($input['title'] ?? $_GET['title'] ?? '');
-            $find = $pdo->prepare('SELECT id FROM announcements WHERE title = ? LIMIT 1');
-            $find->execute([$t]);
-            $fId = $find->fetchColumn();
-            if ($fId) $id = (int)$fId;
-        }
-
-        if (!$id) {
-            jsonError('Announcement ID is required for deletion.', 400);
-        }
-
-        $stmt = $pdo->prepare('SELECT title FROM announcements WHERE id = ?');
-        $stmt->execute([$id]);
-        $ann = $stmt->fetch(PDO::FETCH_ASSOC);
-
-        try {
-            $pdo->prepare('DELETE FROM announcement_recipients WHERE announcement_id = ?')->execute([$id]);
-        } catch (Throwable $e) {}
-
-        $delStmt = $pdo->prepare('DELETE FROM announcements WHERE id = ?');
-        $delStmt->execute([$id]);
-
-        logAudit(
-            $pdo,
-            $actor['username'],
-            $actor['userId'] ?? ($actor['id'] ?? null),
-            'Deleted announcement',
-            'announcement',
-            $id,
-            'success',
-            "Title: " . ($ann['title'] ?? 'ID ' . $id)
-        );
-
-        jsonSuccess(['deleted' => true, 'id' => $id]);
     }
 
     jsonError('Method not allowed.', 405);
