@@ -495,17 +495,40 @@ try {
             $prefillPhone = '';
         }
 
+        $regSource = [
+            'first_name'  => $cleanField($spMeta['first_name'] ?? '') ?: ($cleanField($spMeta['user_first_name'] ?? '') ?: ($cleanField($userMeta['first_name'] ?? '') ?: $cleanField($rosterMeta['first_name'] ?? ''))),
+            'middle_name' => $cleanField($spMeta['middle_name'] ?? '') ?: ($cleanField($spMeta['user_middle_name'] ?? '') ?: ($cleanField($userMeta['middle_name'] ?? '') ?: $cleanField($rosterMeta['middle_name'] ?? ''))),
+            'last_name'   => $cleanField($spMeta['last_name'] ?? '') ?: ($cleanField($spMeta['user_last_name'] ?? '') ?: ($cleanField($userMeta['last_name'] ?? '') ?: $cleanField($rosterMeta['last_name'] ?? ''))),
+            'suffix'      => $cleanField($spMeta['suffix'] ?? '') ?: ($cleanField($spMeta['user_suffix'] ?? '') ?: ($cleanField($userMeta['suffix'] ?? '') ?: $cleanField($rosterMeta['suffix'] ?? ''))),
+            'full_name'   => $prefillName,
+        ];
+        $regParts = resolvePersonNameParts([], $regSource);
+        $regFirst = $cleanField($regParts['firstName'] ?? '');
+        $regMiddle = $cleanField($regParts['middleName'] ?? '');
+        $regLast = $cleanField($regParts['lastName'] ?? '');
+        $regSuffix = $cleanField($regParts['suffix'] ?? '');
+        $regFull = $cleanField($regParts['fullName'] ?? '') ?: $prefillName;
+
         $prefill = [
-            'name'              => $prefillName,
-            'date_of_birth'     => $prefillDob,
-            'age'               => $prefillAge !== null ? $prefillAge : '',
-            'sex'               => $prefillSex,
-            'civil_status'      => $prefillCivil,
-            'place_of_birth'    => $prefillPob,
-            'guardian_name'     => $prefillGuardian,
-            'permanent_address' => $prefillAddress,
-            'email_address'     => $prefillEmail,
-            'cellphone_number'  => $prefillPhone,
+            'name'                   => $regFull !== '' ? $regFull : $prefillName,
+            'first_name'             => $regFirst,
+            'middle_name'            => $regMiddle,
+            'last_name'              => $regLast,
+            'suffix'                 => $regSuffix,
+            'registered_full_name'   => $regFull !== '' ? $regFull : $prefillName,
+            'registered_first_name'  => $regFirst,
+            'registered_middle_name' => $regMiddle,
+            'registered_last_name'   => $regLast,
+            'registered_suffix'      => $regSuffix,
+            'date_of_birth'          => $prefillDob,
+            'age'                    => $prefillAge !== null ? $prefillAge : '',
+            'sex'                    => $prefillSex,
+            'civil_status'           => $prefillCivil,
+            'place_of_birth'         => $prefillPob,
+            'guardian_name'          => $prefillGuardian,
+            'permanent_address'      => $prefillAddress,
+            'email_address'          => $prefillEmail,
+            'cellphone_number'       => $prefillPhone,
         ];
 
         if (!$sheet) {
@@ -545,7 +568,33 @@ try {
             jsonError('Could not resolve student account to associate information sheet.', 400);
         }
 
-        $name = formatFormalTitleCase($input['name'] ?? '');
+        $firstNameIn = formatFormalTitleCase((string)($input['first_name'] ?? ($input['firstName'] ?? '')));
+        $middleNameIn = formatFormalTitleCase((string)($input['middle_name'] ?? ($input['middleName'] ?? '')));
+        $lastNameIn = formatFormalTitleCase((string)($input['last_name'] ?? ($input['lastName'] ?? '')));
+        $suffixIn = trim((string)($input['suffix'] ?? ''));
+        if (strcasecmp($suffixIn, 'None') === 0) {
+            $suffixIn = '';
+        }
+        $hasSplitNameInput = array_key_exists('first_name', $input) || array_key_exists('firstName', $input)
+            || array_key_exists('last_name', $input) || array_key_exists('lastName', $input);
+
+        if ($hasSplitNameInput) {
+            if ($firstNameIn === '' || $lastNameIn === '') {
+                jsonError('First Name and Last Name are both required on the Information Sheet.', 422);
+            }
+            if (preg_match('/[0-9]/', $firstNameIn) || preg_match('/[0-9]/', $lastNameIn) || ($middleNameIn !== '' && preg_match('/[0-9]/', $middleNameIn))) {
+                jsonError('Student Name cannot contain numbers. Letters only.', 422);
+            }
+            $name = trim(implode(' ', array_filter([$firstNameIn, $middleNameIn, $lastNameIn, $suffixIn], static fn($p) => $p !== '')));
+        } else {
+            $name = formatFormalTitleCase($input['name'] ?? '');
+            $parsedIn = resolvePersonNameParts(['fullName' => $name]);
+            $firstNameIn = $parsedIn['firstName'] ?? '';
+            $middleNameIn = $parsedIn['middleName'] ?? '';
+            $lastNameIn = $parsedIn['lastName'] ?? '';
+            $suffixIn = $parsedIn['suffix'] ?? '';
+        }
+
         $dateOfBirth = trim($input['date_of_birth'] ?? ($input['dateOfBirth'] ?? ''));
         $age = !empty($input['age']) ? (int)$input['age'] : null;
         $placeOfBirth = formatFormalTitleCase($input['place_of_birth'] ?? ($input['placeOfBirth'] ?? ''));
@@ -594,11 +643,73 @@ try {
             jsonError('Cellphone number cannot contain letters. Numbers only.', 422);
         }
 
-        // Preserve official registered account name if established on student profile (and not a placeholder)
-        $spNameStmt = $pdo->prepare('SELECT full_name FROM student_profiles WHERE id = ? LIMIT 1');
+        // Verify submitted name strictly matches the student's registered account name
+        try {
+            ensureStudentProfileNameColumns($pdo);
+        } catch (Throwable $e) {}
+        $spNameStmt = $pdo->prepare('
+            SELECT sp.full_name, sp.first_name, sp.middle_name, sp.last_name, sp.suffix,
+                   u.full_name AS user_full_name, u.first_name AS user_first_name,
+                   u.middle_name AS user_middle_name, u.last_name AS user_last_name, u.suffix AS user_suffix
+            FROM student_profiles sp
+            LEFT JOIN users u ON u.id = sp.user_id
+            WHERE sp.id = ? LIMIT 1
+        ');
         $spNameStmt->execute([$studentProfileId]);
-        $existingProfileName = trim((string)$spNameStmt->fetchColumn());
-        $sheetSaveName = (!empty($existingProfileName) && strtolower($existingProfileName) !== 'guest') ? $existingProfileName : $name;
+        $regRow = $spNameStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $existingProfileName = trim((string)($regRow['full_name'] ?: ($regRow['user_full_name'] ?? '')));
+
+        if ($existingProfileName !== '' && strtolower($existingProfileName) !== 'guest') {
+            $normPart = static function (string $s): string {
+                $s = strtolower(trim($s));
+                $s = preg_replace('/\s+/', ' ', $s) ?? $s;
+                return rtrim($s, '.');
+            };
+            $regParsed = resolvePersonNameParts([], [
+                'first_name'  => trim((string)($regRow['first_name'] ?: ($regRow['user_first_name'] ?? ''))),
+                'middle_name' => trim((string)($regRow['middle_name'] ?: ($regRow['user_middle_name'] ?? ''))),
+                'last_name'   => trim((string)($regRow['last_name'] ?: ($regRow['user_last_name'] ?? ''))),
+                'suffix'      => trim((string)($regRow['suffix'] ?: ($regRow['user_suffix'] ?? ''))),
+                'full_name'   => $existingProfileName,
+            ]);
+            $expFirst = $normPart((string)($regParsed['firstName'] ?? ''));
+            $expMiddle = $normPart((string)($regParsed['middleName'] ?? ''));
+            $expLast = $normPart((string)($regParsed['lastName'] ?? ''));
+            $expSuffix = $normPart((string)($regParsed['suffix'] ?? ''));
+            $expFull = $normPart((string)($regParsed['fullName'] ?? $existingProfileName));
+
+            $gotFirst = $normPart($firstNameIn);
+            $gotMiddle = $normPart($middleNameIn);
+            $gotLast = $normPart($lastNameIn);
+            $gotSuffix = $normPart($suffixIn);
+            $gotFull = $normPart($name);
+
+            $nameMatches = false;
+            if ($expFirst !== '' && $expLast !== '') {
+                $firstOk = ($gotFirst === $expFirst);
+                $lastOk = ($gotLast === $expLast);
+                $middleOk = true;
+                if ($expMiddle !== '' && $gotMiddle !== '') {
+                    $middleOk = ($gotMiddle === $expMiddle)
+                        || (strlen($gotMiddle) === 1 && str_starts_with($expMiddle, $gotMiddle))
+                        || (strlen($expMiddle) === 1 && str_starts_with($gotMiddle, $expMiddle));
+                }
+                $suffixOk = true;
+                if ($expSuffix !== '' && $gotSuffix !== '') {
+                    $suffixOk = ($gotSuffix === $expSuffix);
+                }
+                $nameMatches = ($firstOk && $lastOk && $middleOk && $suffixOk) || ($gotFull === $expFull);
+            } else {
+                $nameMatches = ($gotFull === $expFull);
+            }
+
+            if (!$nameMatches) {
+                $expectedDisplay = trim((string)($regParsed['fullName'] ?: $existingProfileName));
+                jsonError("The entered name does not match your registered account name ({$expectedDisplay}). Please enter your own registered first and last name to proceed.", 422);
+            }
+        }
+
+        $sheetSaveName = (!empty($existingProfileName) && strtolower($existingProfileName) !== 'guest') ? $name : $name;
 
         $upsert = $pdo->prepare('
             INSERT INTO student_information_sheets (
