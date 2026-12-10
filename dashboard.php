@@ -103,8 +103,10 @@ try {
 
         
 
+        ensureDtrEarlyLeaveColumns($pdo);
         $hoursQuery = $pdo->query("
-            SELECT id, status, shift_date, time_in, time_out, total_duration, hours_rendered
+            SELECT id, status, shift_date, time_in, time_out, total_duration, hours_rendered,
+                   teacher_status, early_leave, early_leave_reason, remarks
             FROM dtr_records
             WHERE LOWER(TRIM(COALESCE(status, ''))) != 'absent'
         ");

@@ -516,7 +516,9 @@ try {
             $isActive = empty($r['time_out']);
             if ($isActive) $activeShifts++;
 
-            $durationText = $r['total_duration'];
+            $earlyMeta = extractEarlyLeaveMeta($r);
+            $isVerifiedEarlyLeave = !empty($earlyMeta['earlyLeave']) && strtolower(trim((string)($r['teacher_status'] ?? ''))) === 'verified';
+            $durationText = $isVerifiedEarlyLeave ? '8h 0m' : $r['total_duration'];
             if (!$durationText && !empty($r['time_in']) && !empty($r['time_out'])) {
                 $st = strtotime("{$r['shift_date']} {$r['time_in']}");
                 $et = strtotime("{$r['shift_date']} {$r['time_out']}");
@@ -524,7 +526,6 @@ try {
                     $durationText = calculateDurationText($et - $st);
                 }
             }
-            $earlyMeta = extractEarlyLeaveMeta($r);
             $rawTimeIn = trim((string)($r['time_in'] ?? ''));
             $rawTimeOut = trim((string)($r['time_out'] ?? ''));
             $isPlaceholderIn = ($rawTimeIn === '' || $rawTimeIn === '00:00:00' || $rawTimeIn === '00:00');
@@ -604,7 +605,9 @@ try {
 
             if ($tRow) {
                 $hrs = computeEffectiveDtrHours($tRow);
-                $durationText = $tRow['total_duration'];
+                $todayEarlyMeta = extractEarlyLeaveMeta($tRow);
+                $isTodayVerifiedEarly = !empty($todayEarlyMeta['earlyLeave']) && strtolower(trim((string)($tRow['teacher_status'] ?? ''))) === 'verified';
+                $durationText = $isTodayVerifiedEarly ? '8h 0m' : $tRow['total_duration'];
                 if (!$durationText && !empty($tRow['time_in']) && !empty($tRow['time_out'])) {
                     $st = strtotime("{$tRow['shift_date']} {$tRow['time_in']}");
                     $et = strtotime("{$tRow['shift_date']} {$tRow['time_out']}");
@@ -612,7 +615,6 @@ try {
                         $durationText = calculateDurationText($et - $st);
                     }
                 }
-                $todayEarlyMeta = extractEarlyLeaveMeta($tRow);
                 $todayRecord = [
                     'id' => (int)$tRow['id'],
                     'studentId' => $tRow['student_id'] ? (int)$tRow['student_id'] : 1,
@@ -1401,6 +1403,23 @@ try {
             || !empty($record['am_time_in']) || !empty($record['pm_time_in']);
         $isExistingAbsence = in_array($existingStatusLower, ['absent', 'unexcused', 'excused', 'make-up duty', 'make-up completed'], true)
             || !$existingHasRealIn;
+        $existingEarlyMeta = extractEarlyLeaveMeta($record);
+        $isExistingEarlyLeave = !empty($existingEarlyMeta['earlyLeave']) && !$isExistingAbsence;
+        $teacherStatusLower = strtolower(trim((string)($teacherStatus ?? '')));
+        $verifyingEarlyLeave = $isExistingEarlyLeave && ($teacherStatusLower === 'verified');
+
+        if ($isExistingEarlyLeave) {
+            if (empty($record['early_leave'])) {
+                $updates[] = 'early_leave = 1';
+            }
+            if (!empty($existingEarlyMeta['earlyLeaveReason']) && trim((string)($record['early_leave_reason'] ?? '')) === '') {
+                $updates[] = 'early_leave_reason = ?';
+                $params[] = $existingEarlyMeta['earlyLeaveReason'];
+            }
+        }
+        if ($verifyingEarlyLeave && ($hoursInput === null || !is_numeric($hoursInput) || (float)$hoursInput < 8.0)) {
+            $hoursInput = 8.0;
+        }
 
         if ($teacherStatus !== null) {
             $updates[] = 'teacher_status = ?';
@@ -1426,14 +1445,22 @@ try {
             $updates[] = 'remarks = ?';
             $params[] = $remarks;
         }
+        $updatedHoursRendered = null;
+        $updatedTotalDuration = null;
         if ($hoursInput !== null && is_numeric($hoursInput)) {
             $parsedHrs = max(0.0, min(80.0, round((float)$hoursInput, 2)));
             $hPart = (int)floor($parsedHrs);
             $mPart = (int)round(($parsedHrs - $hPart) * 60);
+            if ($mPart >= 60) {
+                $hPart += 1;
+                $mPart = 0;
+            }
+            $updatedHoursRendered = $parsedHrs;
+            $updatedTotalDuration = "{$hPart}h {$mPart}m";
             $updates[] = 'hours_rendered = ?';
             $params[] = $parsedHrs;
             $updates[] = 'total_duration = ?';
-            $params[] = "{$hPart}h {$mPart}m";
+            $params[] = $updatedTotalDuration;
         }
         if ($makeUpLocInput !== null) {
             $updates[] = 'make_up_location = ?';
@@ -1461,7 +1488,9 @@ try {
         if ($studentTarget !== '') {
             $isFlagged = ($teacherStatus === 'flagged' || $supervisorStatus === 'flagged' || strtolower($status ?? '') === 'flagged');
             $verTitle = $isFlagged ? 'Attendance Flagged' : 'Attendance Verified';
-            $verMsg = "Your attendance for {$record['shift_date']} was reviewed" . ($teacherStatus ? " (Teacher: {$teacherStatus})" : "") . ($supervisorStatus ? " (Supervisor: {$supervisorStatus})" : "") . ($remarks ? ". Remarks: {$remarks}" : ".");
+            $verMsg = $verifyingEarlyLeave
+                ? "Your early leave for {$record['shift_date']} was verified and credited as 8 hours." . ($remarks ? " Remarks: {$remarks}" : "")
+                : "Your attendance for {$record['shift_date']} was reviewed" . ($teacherStatus ? " (Teacher: {$teacherStatus})" : "") . ($supervisorStatus ? " (Supervisor: {$supervisorStatus})" : "") . ($remarks ? ". Remarks: {$remarks}" : ".");
             createNotification(
                 $pdo,
                 $studentTarget,
@@ -1477,12 +1506,29 @@ try {
             logActivity($pdo, $actor['username'], 'teacher', 'dtr_shift_approved', 'DTR shift approved', "Shift for {$record['student_name']} on {$record['shift_date']} verified", $id);
         }
 
+        $finalTeacherStatus = $teacherStatus ?? ($record['teacher_status'] ?? 'pending');
+        $finalSupervisorStatus = $supervisorStatus ?? ($record['supervisor_status'] ?? 'pending');
+        $finalStatus = $status !== null ? ucfirst($status) : ($record['status'] ?? 'Present');
+        $finalStatusLower = strtolower(trim((string)$finalStatus));
+        $finalTeacherLower = strtolower(trim((string)$finalTeacherStatus));
+        $finalHours = $updatedHoursRendered !== null
+            ? $updatedHoursRendered
+            : ($verifyingEarlyLeave ? 8.0 : computeEffectiveDtrHours($record));
+        $finalDuration = $updatedTotalDuration ?? ($verifyingEarlyLeave ? '8h 0m' : ($record['total_duration'] ?? null));
+        $finalVerified = $isExistingEarlyLeave
+            ? ($finalTeacherLower === 'verified')
+            : ($finalTeacherLower === 'verified' || in_array($finalStatusLower, ['approved', 'excused', 'make-up completed', 'make-up duty'], true));
+
         jsonSuccess([
             'id' => $id,
             'updated' => true,
-            'teacherStatus' => $teacherStatus ?? ($record['teacher_status'] ?? 'pending'),
-            'supervisorStatus' => $supervisorStatus ?? ($record['supervisor_status'] ?? 'pending'),
-            'status' => $status !== null ? ucfirst($status) : ($record['status'] ?? 'Present'),
+            'teacherStatus' => $finalTeacherStatus,
+            'supervisorStatus' => $finalSupervisorStatus,
+            'status' => $finalStatus,
+            'hoursRendered' => $finalHours,
+            'hours' => $finalHours,
+            'totalDuration' => $finalDuration,
+            'verified' => $finalVerified,
             'message' => 'Attendance record updated successfully.'
         ]);
     }

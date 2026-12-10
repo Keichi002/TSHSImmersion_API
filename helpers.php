@@ -2625,8 +2625,10 @@ function attachEvaluationEligibilityToStudentRows(PDO $pdo, array $rows): array
                 $conds[] = "LOWER(TRIM(COALESCE(lrn, ''))) IN ({$phStr})";
                 $params = array_merge($params, $allStrings, $allStrings, $allStrings);
             }
+            ensureDtrEarlyLeaveColumns($pdo);
             $stmt = $pdo->prepare("
                 SELECT id, student_id, status, shift_date, time_in, time_out, total_duration,
+                       teacher_status, early_leave, early_leave_reason, remarks,
                        LOWER(TRIM(COALESCE(username, ''))) AS u_key,
                        LOWER(TRIM(COALESCE(student_name, ''))) AS sn_key,
                        LOWER(TRIM(COALESCE(lrn, ''))) AS lrn_key,
@@ -2923,6 +2925,44 @@ function isWeekendAutoAbsentDtrRow(array $row): bool
 }
 
 /**
+ * Ensure early leave columns exist on dtr_records before querying them directly.
+ */
+function ensureDtrEarlyLeaveColumns(PDO $pdo): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN early_leave TINYINT(1) NOT NULL DEFAULT 0"); } catch (Throwable $e) {}
+    try { $pdo->exec("ALTER TABLE dtr_records ADD COLUMN early_leave_reason TEXT NULL"); } catch (Throwable $e) {}
+}
+
+/**
+ * Determine whether a DTR row is a teacher/coordinator-verified Early Leave shift.
+ */
+function isVerifiedEarlyLeaveDtrRow(array $row): bool
+{
+    $statusLower = strtolower(trim((string)($row['status'] ?? '')));
+    if ($statusLower === 'absent') {
+        return false;
+    }
+
+    $teacherStatus = strtolower(trim((string)($row['teacher_status'] ?? ($row['teacherStatus'] ?? ''))));
+    if ($teacherStatus !== 'verified') {
+        return false;
+    }
+
+    $earlyReason = trim((string)($row['early_leave_reason'] ?? ($row['earlyLeaveReason'] ?? '')));
+    $remarksText = (string)($row['remarks'] ?? ($row['notes'] ?? ''));
+
+    return !empty($row['early_leave'])
+        || !empty($row['earlyLeave'])
+        || $earlyReason !== ''
+        || (bool)preg_match('/\bEarly Leave\b/i', $remarksText);
+}
+
+/**
  * Compute effective rendered hours for a single DTR record using stored hours_rendered,
  * total_duration text, or time_in / time_out (deducting 1h lunch across 12:00-13:00, capped at 8h).
  */
@@ -2931,6 +2971,10 @@ function computeEffectiveDtrHours(array $row): float
     $statusLower = strtolower(trim((string)($row['status'] ?? '')));
     if ($statusLower === 'absent') {
         return 0.0;
+    }
+
+    if (isVerifiedEarlyLeaveDtrRow($row)) {
+        return 8.0;
     }
 
     $hrs = (float)($row['hours_rendered'] ?? 0);
@@ -3040,8 +3084,10 @@ function getStudentRenderedHoursMap(PDO $pdo, array $studentRefs): array
                 $conds[] = "LOWER(TRIM(COALESCE(lrn, ''))) IN ({$phStr})";
                 $params = array_merge($params, $allStrings, $allStrings, $allStrings);
             }
+            ensureDtrEarlyLeaveColumns($pdo);
             $stmt = $pdo->prepare("
                 SELECT id, student_id, status, shift_date, time_in, time_out, total_duration, hours_rendered,
+                       teacher_status, early_leave, early_leave_reason, remarks,
                        LOWER(TRIM(COALESCE(username, ''))) AS u_key,
                        LOWER(TRIM(COALESCE(student_name, ''))) AS sn_key,
                        LOWER(TRIM(COALESCE(lrn, ''))) AS lrn_key

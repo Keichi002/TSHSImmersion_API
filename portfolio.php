@@ -343,9 +343,11 @@ try {
         $profileEmail  = trim((string)($profile['email'] ?? ($profile['user_email'] ?? '')));
         $profileLrn    = trim((string)($profile['lrn'] ?? ''));
 
+        ensureDtrEarlyLeaveColumns($pdo);
         $shiftsStmt = $pdo->prepare("
             SELECT id, shift_date, time_in, time_out, am_time_in, am_time_out, pm_time_in, pm_time_out,
-                   total_duration, hours_rendered, status, supervisor_status, teacher_status, location_in, verification_method, remarks as notes
+                   total_duration, hours_rendered, status, supervisor_status, teacher_status, location_in, verification_method,
+                   early_leave, early_leave_reason, remarks, remarks as notes
             FROM dtr_records
             WHERE (? > 0 AND student_id = ?)
                OR (? > 0 AND student_id = ?)
@@ -394,6 +396,9 @@ try {
                 $stLower = 'absent';
             }
             $effHrs = computeEffectiveDtrHours($sr);
+            if (isVerifiedEarlyLeaveDtrRow($sr)) {
+                $sr['total_duration'] = '8h 0m';
+            }
             $sr['hours_rendered'] = number_format($effHrs, 2, '.', '');
             $sr['hoursRendered'] = $effHrs;
             $totalHours += $effHrs;

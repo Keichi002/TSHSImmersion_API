@@ -262,11 +262,13 @@ try {
                 
                 
                 case 'attendance': {
+                    ensureDtrEarlyLeaveColumns($pdo);
                     $q = '
                         SELECT d.id, d.student_id, d.student_name, d.username, d.company_name, d.lrn,
                                COALESCE(NULLIF(d.section, ""), MAX(sp.section)) AS section,
                                d.shift_date, d.time_in, d.time_out, d.total_duration, d.hours_rendered, d.status,
                                d.teacher_status, d.supervisor_status,
+                               d.early_leave, d.early_leave_reason,
                                d.location_in, d.location_out, d.lat_in, d.lng_in,
                                d.late_reason, d.absence_reason, d.remarks,
                                d.verification_method, d.school_year, d.semester
@@ -329,6 +331,9 @@ try {
                         }
 
                         $hrs = computeEffectiveDtrHours($r);
+                        if (isVerifiedEarlyLeaveDtrRow($r)) {
+                            $r['total_duration'] = '8h 0m';
+                        }
                         $r['hours_rendered'] = number_format($hrs, 2, '.', '');
                         $r['hoursRendered'] = $hrs;
                         $totalHoursSum += $hrs;
