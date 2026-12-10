@@ -51,8 +51,6 @@ try {
         }
         $query .= ' ORDER BY created_at DESC';
 
-        $pdo->exec("DELETE FROM company_transfers WHERE username IN ('keir.variacion', 'john.flores', 'justine.villanueva', 'john.cabon', 'james.olavides') OR student_name IN ('Keir John Variacion', 'John Leo Flores', 'Justine Villanueva', 'John Jerry Cabon', 'James Justine Olavides')");
-
         $stmt = $pdo->prepare($query);
         $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);

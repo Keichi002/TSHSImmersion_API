@@ -4,6 +4,9 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/helpers.php';
 
 setCorsHeaders();
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
+header('Expires: 0');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
@@ -669,11 +672,21 @@ try {
         }
         $query .= ' ORDER BY j.journal_date DESC, j.created_at DESC';
 
-        $pdo->exec("DELETE FROM accomplishment_journals WHERE username IN ('john.flores','justine.villanueva','john.cabon','james.olavides') OR student_name IN ('John Leo Flores','Justine Villanueva','John Jerry Cabon','James Justine Olavides')");
-
         $stmt = $pdo->prepare($query);
         $stmt->execute($params);
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $rawRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $rows = [];
+        $seenJournalIds = [];
+        foreach ($rawRows as $r) {
+            $jid = (int)($r['id'] ?? 0);
+            if ($jid > 0 && isset($seenJournalIds[$jid])) {
+                continue;
+            }
+            if ($jid > 0) {
+                $seenJournalIds[$jid] = true;
+            }
+            $rows[] = $r;
+        }
 
         $data = array_map(function($r) {
             return [
