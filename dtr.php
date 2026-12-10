@@ -6,6 +6,9 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/helpers.php';
 
 setCorsHeaders();
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
+header('Expires: 0');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
@@ -570,7 +573,9 @@ try {
                 'school_year' => $r['school_year'] ?? null,
                 'semester' => $r['semester'] ?? null,
                 'status' => $normalizedStatus,
-                'verified' => ($r['teacher_status'] === 'verified' || in_array(strtolower((string)($r['status'] ?? '')), ['approved', 'excused', 'make-up completed', 'make-up duty'], true)),
+                'verified' => $earlyMeta['earlyLeave']
+                    ? (strtolower(trim((string)($r['teacher_status'] ?? ''))) === 'verified')
+                    : (strtolower(trim((string)($r['teacher_status'] ?? ''))) === 'verified' || in_array($statusLowerRow, ['approved', 'excused', 'make-up completed', 'make-up duty'], true)),
                 'remarks' => $r['remarks'] ?? '',
                 'lateReason' => $r['late_reason'] ?? null,
                 'late_reason' => $r['late_reason'] ?? null,
@@ -641,6 +646,9 @@ try {
                     'supervisorStatus' => $tRow['supervisor_status'] ?? 'pending',
                     'teacherStatus' => $tRow['teacher_status'] ?? 'pending',
                     'status' => ucfirst($tRow['status'] ?? 'Present'),
+                    'verified' => $todayEarlyMeta['earlyLeave']
+                        ? (strtolower(trim((string)($tRow['teacher_status'] ?? ''))) === 'verified')
+                        : (strtolower(trim((string)($tRow['teacher_status'] ?? ''))) === 'verified' || in_array(strtolower(trim((string)($tRow['status'] ?? ''))), ['approved', 'excused', 'make-up completed', 'make-up duty'], true)),
                     'isTimedIn' => !empty($tRow['time_in']),
                     'isTimedOut' => !empty($tRow['time_out']),
                     'remarks' => $tRow['remarks'] ?? '',
@@ -1046,6 +1054,8 @@ try {
 
             $earlyLeaveReason = trim($input['earlyLeaveReason'] ?? ($input['early_leave_reason'] ?? ''));
             $isEarlyLeave = !empty($input['earlyLeave']) || $earlyLeaveReason !== '' || ($serverTime < $shiftEndTime);
+            $nextTeacherStatus = $isEarlyLeave ? 'pending' : ($record['teacher_status'] ?? 'pending');
+            $nextSupervisorStatus = $isEarlyLeave ? 'pending' : ($record['supervisor_status'] ?? 'pending');
             $methodLabel = $isEarlyLeave
                 ? ($verificationMethod === 'early_leave_reason' ? 'Early Leave Form' : (($verificationMethod === 'camera_fallback' || $verificationMethod === 'standard' || $verificationMethod === 'manual') ? 'Fallback' : 'Face Capture'))
                 : (($verificationMethod === 'camera_fallback' || $verificationMethod === 'standard' || $verificationMethod === 'manual') ? 'Fallback' : 'Face Capture');
@@ -1057,6 +1067,7 @@ try {
                 SET time_out = ?, am_time_out = COALESCE(?, am_time_out), pm_time_out = COALESCE(?, pm_time_out),
                     total_duration = ?, hours_rendered = ?, location_out = ?, 
                     verification_method = ?, status = ?,
+                    teacher_status = ?, supervisor_status = ?,
                     early_leave = ?, early_leave_reason = COALESCE(?, early_leave_reason),
                     teacher_id = COALESCE(?, teacher_id), teacher_username = COALESCE(?, teacher_username),
                     remarks = CONCAT(COALESCE(remarks, ""), ?)
@@ -1071,6 +1082,8 @@ try {
                 $locationOut,
                 $verificationMethod,
                 $finalStatus,
+                $nextTeacherStatus,
+                $nextSupervisorStatus,
                 $isEarlyLeave ? 1 : 0,
                 $earlyLeaveReason !== '' ? $earlyLeaveReason : null,
                 $teacherId,
@@ -1141,8 +1154,9 @@ try {
                 'verificationMethod' => $verificationMethod,
                 'teacherId' => $teacherId,
                 'teacherUsername' => $teacherUsername,
-                'teacherStatus' => $record['teacher_status'] ?? 'pending',
-                'supervisorStatus' => $record['supervisor_status'] ?? 'pending',
+                'teacherStatus' => $nextTeacherStatus,
+                'supervisorStatus' => $nextSupervisorStatus,
+                'verified' => $isEarlyLeave ? false : (strtolower(trim((string)$nextTeacherStatus)) === 'verified'),
                 'earlyLeave' => (bool)$isEarlyLeave,
                 'earlyLeaveReason' => $earlyLeaveReason !== '' ? $earlyLeaveReason : null,
                 'remarks' => trim((string)($record['remarks'] ?? '') . $completedNote),
